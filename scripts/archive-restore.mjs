@@ -339,7 +339,9 @@ export function createGoogleDriveArchiveManager({ dataDir, service, worker, now 
     if (e.local.valid && e.local.populated && !e.remote.populated) return { decision: "local_to_empty", choices: ["use-local", "cancel"] };
     if (e.local.valid && !e.local.populated && !e.remote.populated) return { decision: "initialize", choices: ["initialize", "cancel"] };
     if (e.remote.populated && !e.local.populated) return { decision: e.local.valid ? "drive_to_empty" : "local_invalid", choices: ["use-drive", "cancel"] };
-    if (e.local.valid && e.local.populated && e.remote.populated && e.local.fingerprint === e.remote.fingerprint) return { decision: "equivalent", choices: ["equivalent", "cancel"] };
+    // Compare content, not bytes: a restore bumps the archive generation in the
+    // control catalogs, so a fresh restore never matches Drive byte for byte.
+    if (e.local.valid && e.local.populated && e.remote.populated && e.local.contentFingerprint && e.local.contentFingerprint === e.remote.contentFingerprint) return { decision: "equivalent", choices: ["equivalent", "cancel"] };
     if (e.local.valid && e.local.populated && e.remote.populated) return { decision: "different", choices: ["use-local", "use-drive", "cancel"] };
     return { decision: "local_invalid", choices: e.remote.populated ? ["use-drive", "cancel"] : ["cancel"] };
   }
@@ -353,6 +355,7 @@ export function createGoogleDriveArchiveManager({ dataDir, service, worker, now 
       await prune();
       const d = decision(evidence, kind), size = (v) => ({ files: v?.files?.length || 0, bytes: (v?.files || []).reduce((n, f) => n + f.size, 0) });
       return { actionToken, operation: kind, decision: d.decision, choices: d.choices, expiresInMs: 600_000,
+        differingFiles: Number.isSafeInteger(evidence.differingFiles) ? evidence.differingFiles : null,
         local: { valid: evidence.local.valid, populated: evidence.local.populated, fingerprint: evidence.local.fingerprint, ...size(evidence.local.inventory) },
       remote: { valid: evidence.remote.valid, empty: evidence.remote.valid && !evidence.remote.populated, populated: evidence.remote.populated, fingerprint: evidence.remote.fingerprint, error: evidence.remote.errorCode || null, ...size(evidence.remote.inventory) } };
     } finally { busy = false; }

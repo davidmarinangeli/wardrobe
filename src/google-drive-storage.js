@@ -124,6 +124,7 @@ function presentPreview(raw) {
     operation: raw.operation === "restore" ? "restore" : "activation",
     decision: typeof raw.decision === "string" ? raw.decision : "unavailable",
     choices: Array.isArray(raw.choices) ? raw.choices.filter((choice) => ["use-local", "use-drive", "initialize", "equivalent", "cancel"].includes(choice)) : [],
+    differingFiles: Number.isSafeInteger(raw.differingFiles) && raw.differingFiles > 0 ? raw.differingFiles : null,
     local: {
       valid: raw.local?.valid === true,
       populated: raw.local?.populated === true,

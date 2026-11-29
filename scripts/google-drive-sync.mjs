@@ -441,6 +441,58 @@ async function readOptionalJson(directory, relative, fallback) {
   catch (error) { if (error.code === "ENOENT") return structuredClone(fallback); throw new GoogleDriveSyncError("archive_invalid"); }
 }
 
+// A restore rewrites these fields of the two control catalogs (it bumps the
+// archive generation so open tabs notice the swap), so a freshly restored
+// archive never matches its Drive source byte for byte. Content comparison
+// ignores them: they say how the copy got here, not what is in it.
+const ARCHIVE_CONTROL_FIELDS = Object.freeze({
+  "archive-metadata.json": Object.freeze(["archiveGeneration"]),
+  "browser-state.json": Object.freeze(["archiveGeneration", "revision", "migrationSealed", "migratedFields"]),
+});
+const ARCHIVE_CONTROL_DEFAULTS = Object.freeze({
+  "archive-metadata.json": { schemaVersion: ARCHIVE_SCHEMA_VERSION, referenceSources: {} },
+  "browser-state.json": { version: 1, declutterKeptIds: [], dismissedNudges: [], modelTier: "standard", onboardingDismissed: false, wornToday: { day: "", ids: [] } },
+});
+
+function withoutArchiveControls(relative, value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const payload = { ...value };
+  for (const key of ARCHIVE_CONTROL_FIELDS[relative]) delete payload[key];
+  return payload;
+}
+
+/**
+ * One digest per archive path, with the control catalogs reduced to their
+ * content (control fields dropped, missing keys filled with defaults). Two
+ * archives with the same digests hold the same wardrobe. Throws
+ * `archive_invalid` on an unreadable control catalog.
+ */
+async function archiveContentDigests(inventory, directory) {
+  const digests = new Map(inventory.files.map((entry) => [entry.path, `file:${entry.size}:${entry.sha256}`]));
+  for (const relative of Object.keys(ARCHIVE_CONTROL_FIELDS)) {
+    const value = await readOptionalJson(directory, relative, {});
+    const merged = value && typeof value === "object" && !Array.isArray(value) ? { ...ARCHIVE_CONTROL_DEFAULTS[relative], ...value } : value;
+    digests.set(relative, `json:${sha256(canonicalJson(withoutArchiveControls(relative, merged)))}`);
+  }
+  return digests;
+}
+
+function contentFingerprint(digests) {
+  return sha256(canonicalJson([...digests].sort(([left], [right]) => left.localeCompare(right, "en"))));
+}
+
+function countDifferingPaths(left, right) {
+  let count = 0;
+  for (const relative of new Set([...left.keys(), ...right.keys()])) if (left.get(relative) !== right.get(relative)) count += 1;
+  return count;
+}
+
+async function contentEvidence(snapshot) {
+  if (!snapshot?.inventory || !snapshot.directory) return null;
+  try { return await archiveContentDigests(snapshot.inventory, snapshot.directory); }
+  catch { return null; }
+}
+
 async function verifyRestoreControlTransform({ remoteDirectory, localDirectory, remoteInventory, localInventory, previousLocalDirectory }) {
   const remoteFiles = new Map(remoteInventory.files.map((entry) => [entry.path, entry]));
   const localFiles = new Map(localInventory.files.map((entry) => [entry.path, entry]));
@@ -483,10 +535,7 @@ async function verifyRestoreControlTransform({ remoteDirectory, localDirectory, 
     catch { previousBrowser = emptyBrowserState; }
   }
   const knownMigratedFields = ["itemEdits", "deletedIds", "colorProfile", "declutterKeptIds", "dismissedNudges", "modelTier", "onboardingDismissed", "wornToday"];
-  const stripBrowserControls = (value) => {
-    const { archiveGeneration: _generation, revision: _revision, migrationSealed: _sealed, migratedFields: _migrated, ...payload } = value;
-    return payload;
-  };
+  const stripBrowserControls = (value) => withoutArchiveControls("browser-state.json", value);
   if (!Number.isSafeInteger(browserGeneration) || browserGeneration <= Math.max(remoteBrowser.archiveGeneration || 0, previousBrowser.archiveGeneration || 0)
       || browserGeneration !== generation || localBrowser.migrationSealed !== true
       || JSON.stringify(localBrowser.migratedFields) !== JSON.stringify(knownMigratedFields)
@@ -2051,6 +2100,11 @@ export function createGoogleDriveSyncWorker({ service, dataDir, pollIntervalMs =
       }
       const localPopulated = !(await isSemanticallyEmpty(local.inventory, local.directory));
       const remotePopulated = remote.valid && remote.exists && !(await isSemanticallyEmpty(remote.inventory, remote.directory));
+      const localDigests = local.valid !== false ? await contentEvidence(local) : null;
+      const remoteDigests = remote.valid && remote.exists ? await contentEvidence(remote) : null;
+      local.contentFingerprint = localDigests ? contentFingerprint(localDigests) : null;
+      remote.contentFingerprint = remoteDigests ? contentFingerprint(remoteDigests) : null;
+      const differingFiles = localDigests && remoteDigests ? countDifferingPaths(localDigests, remoteDigests) : null;
       const evidenceId = randomUUID();
       previewEvidence.set(evidenceId, {
         target, local, localPopulated, remote, remotePopulated, allowInvalidLocal,
@@ -2061,12 +2115,14 @@ export function createGoogleDriveSyncWorker({ service, dataDir, pollIntervalMs =
       return {
         evidenceId,
         target,
-        local: { fingerprint: local.fingerprint, inventory: local.inventory, populated: localPopulated, valid: local.valid !== false, directory: local.directory },
+        differingFiles,
+        local: { fingerprint: local.fingerprint, contentFingerprint: local.contentFingerprint, inventory: local.inventory, populated: localPopulated, valid: local.valid !== false, directory: local.directory },
         remote: {
           valid: remote.valid,
           empty: remote.valid && !remote.exists,
           exists: Boolean(remote.exists),
           fingerprint: remote.fingerprint || null,
+          contentFingerprint: remote.contentFingerprint,
           manifestMatches: Boolean(remote.manifestMatches),
           populated: remotePopulated,
           directory: remote.directory || null,
@@ -2126,7 +2182,12 @@ export function createGoogleDriveSyncWorker({ service, dataDir, pollIntervalMs =
           const remotePopulated = freshRemote.exists && !(await isSemanticallyEmpty(freshRemote.inventory, token.remote.directory));
           if (localPopulated !== token.localPopulated || remotePopulated !== token.remotePopulated) throw new GoogleDriveSyncError("snapshot_changed");
           if (decision.choice === "equivalent") {
-            if (!freshRemote.exists || !freshRemote.manifestMatches || freshLocal.fingerprint !== freshRemote.fingerprint) throw new GoogleDriveSyncError("sync_conflict");
+            // Drive is pinned to the previewed snapshot above, so its content
+            // fingerprint from the preview download still holds. A control-only
+            // difference (a fresh restore) is uploaded by the first sync.
+            const freshDigests = await contentEvidence(freshLocal);
+            if (!freshRemote.exists || !freshRemote.manifestMatches || !freshDigests || !token.remote.contentFingerprint
+                || contentFingerprint(freshDigests) !== token.remote.contentFingerprint) throw new GoogleDriveSyncError("sync_conflict");
           } else if (decision.choice === "initialize") {
             if (localPopulated || remotePopulated) throw new GoogleDriveSyncError("sync_conflict");
           } else if (decision.choice === "use-local") {

@@ -68,13 +68,13 @@ function previewPlan(preview) {
     case "initialize":
       return { title: "Non c’è ancora niente da copiare", body: "Il computer e Drive sono entrambi vuoti. Il backup partirà con i primi capi che aggiungi.", action: can("initialize") && activate("initialize", "Attiva backup") };
     case "equivalent":
-      return { title: "Su Drive c’è già la stessa copia", body: "Il computer e Drive contengono gli stessi dati: non serve caricare nulla.", action: can("equivalent") && activate("equivalent", "Attiva backup") };
+      return { title: "Su Drive c’è già la stessa copia", body: "Il computer e Drive contengono gli stessi dati: non serve ricaricare le foto.", action: can("equivalent") && activate("equivalent", "Attiva backup") };
     case "drive_to_empty":
       return { title: "Su Drive c’è già un archivio", body: "Il computer non ha ancora dati. L’archivio su Drive verrà copiato qui e il backup resterà attivo.", action: can("use-drive") && replaceLocal("Copia da Drive e attiva", false) };
     case "different":
       return {
         title: "Le due copie sono diverse",
-        body: "Scegli quale tenere. L’altra verrà sostituita per intero e quello che c’è solo lì andrà perso.",
+        body: `${preview.differingFiles ? `${preview.differingFiles === 1 ? "Un file è diverso" : `${formatCount(preview.differingFiles)} file sono diversi`} tra le due copie. ` : ""}Scegli quale tenere. L’altra verrà sostituita per intero e quello che c’è solo lì andrà perso.`,
         options: [
           can("use-local") && { title: "Tieni la copia del computer", detail: "I dati su Drive vengono sostituiti.", action: { ...activate("use-local", "Sostituisci i dati su Drive"), danger: true } },
           can("use-drive") && { title: "Tieni la copia su Drive", detail: "I dati sul computer vengono sostituiti.", action: replaceLocal("Sostituisci i dati sul computer", true) },

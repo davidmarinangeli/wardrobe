@@ -963,6 +963,95 @@ describe("Google Drive feature 04 archive replacement", { concurrency: false }, 
     assert.equal((await emptyLocal.worker.getSafeStatus()).backupEnabled, false, "valid empty manual restore still preserves the disabled choice");
   });
 
+  it("treats a freshly restored archive as the same copy when backup is activated", async () => {
+    const rootDir = await tempRoot();
+    const drive = makeDrive();
+    const sourceDir = path.join(rootDir, "source");
+    await seedArchive(sourceDir, { id: "same-record", generation: 4 });
+    await mkdir(path.join(sourceDir, "imported"), { recursive: true });
+    await writeFile(path.join(sourceDir, "imported", "photo.png"), Buffer.from("restored media"));
+    const source = realWorker(sourceDir, drive);
+    const sourcePreview = await source.manager.preview("activation");
+    await source.manager.choose({ actionToken: sourcePreview.actionToken, choice: "use-local", operation: "activation" });
+    await waitForBackup(source.worker);
+    await source.worker.stop();
+
+    const localDir = path.join(rootDir, "restored");
+    await seedArchive(localDir, { id: "replace-me", generation: 2 });
+    const local = realWorker(localDir, drive);
+    const restorePreview = await local.manager.preview("restore");
+    await local.manager.choose({ actionToken: restorePreview.actionToken, choice: "use-drive", operation: "restore" });
+    await finishOperation(local.manager);
+    assert.equal((await local.worker.getSafeStatus()).backupEnabled, false);
+
+    const restoredMetadata = JSON.parse(await readFile(path.join(localDir, "archive-metadata.json"), "utf8"));
+    assert.ok(restoredMetadata.archiveGeneration > 4, "the restore still bumps the archive generation");
+
+    const activation = await local.manager.preview("activation");
+    assert.equal(activation.decision, "equivalent", "only the control catalogs differ after a restore");
+    assert.deepEqual(activation.choices, ["equivalent", "cancel"]);
+    assert.notEqual(activation.local.fingerprint, activation.remote.fingerprint, "the bytes still differ");
+    assert.equal(activation.differingFiles, 0);
+    const copiesBefore = drive.counters.copyFile;
+    const uploadsBefore = drive.counters.starts + drive.counters.createFile;
+    const result = await local.manager.choose({ actionToken: activation.actionToken, choice: "equivalent", operation: "activation" });
+    assert.equal(result.backupEnabled, true);
+    await waitForBackup(local.worker);
+
+    const after = await local.manager.preview("activation");
+    assert.equal(after.decision, "equivalent");
+    assert.equal(after.local.fingerprint, after.remote.fingerprint, "the first sync brings Drive's control catalogs up to date");
+    await local.manager.choose({ actionToken: after.actionToken, choice: "cancel", operation: "activation" });
+    assert.ok(drive.counters.copyFile > copiesBefore, "unchanged media is copied on Drive");
+    assert.ok(drive.counters.starts + drive.counters.createFile - uploadsBefore < 10, "only small catalogs and folders are created, never the whole archive again");
+  });
+
+  it("compares archive content, not control fields, before offering the same copy", async () => {
+    const rootDir = await tempRoot();
+    const drive = makeDrive();
+    const sourceDir = path.join(rootDir, "source");
+    await seedArchive(sourceDir, { id: "same-record", generation: 3 });
+    const source = realWorker(sourceDir, drive);
+    const sourcePreview = await source.manager.preview("activation");
+    await source.manager.choose({ actionToken: sourcePreview.actionToken, choice: "use-local", operation: "activation" });
+    await waitForBackup(source.worker);
+    await source.worker.stop();
+
+    const check = async (name, mutate) => {
+      const dataDir = path.join(rootDir, name);
+      await seedArchive(dataDir, { id: "same-record", generation: 9 });
+      await mutate?.(dataDir);
+      const device = realWorker(dataDir, drive);
+      const preview = await device.manager.preview("activation");
+      await device.manager.choose({ actionToken: preview.actionToken, choice: "cancel", operation: "activation" });
+      await device.worker.stop();
+      return preview;
+    };
+    const editBrowserState = (patch) => async (dataDir) => {
+      const file = path.join(dataDir, "browser-state.json");
+      await writeFile(file, `${JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), ...patch })}\n`);
+    };
+
+    const generationOnly = await check("generation-only", editBrowserState({ revision: 42, migrationSealed: false, migratedFields: ["onboardingDismissed"] }));
+    assert.equal(generationOnly.decision, "equivalent", "generation, revision and migration markers are not content");
+    assert.equal(generationOnly.differingFiles, 0);
+
+    const otherRecord = await check("other-record", (dataDir) => writeFile(path.join(dataDir, "library.json"), `${JSON.stringify([{ id: "other-record" }])}\n`));
+    assert.equal(otherRecord.decision, "different");
+    assert.equal(otherRecord.differingFiles, 1);
+
+    const extraMedia = await check("extra-media", async (dataDir) => {
+      await mkdir(path.join(dataDir, "imported"), { recursive: true });
+      await writeFile(path.join(dataDir, "imported", "only-here.png"), Buffer.from("local only"));
+    });
+    assert.equal(extraMedia.decision, "different");
+    assert.equal(extraMedia.differingFiles, 1);
+
+    const userState = await check("user-state", editBrowserState({ dismissedNudges: ["declutter"] }));
+    assert.equal(userState.decision, "different", "a user field in browser-state.json is content");
+    assert.equal(userState.differingFiles, 1);
+  });
+
   it("keeps a late admitted writer's bytes when restore drains it after preview", async () => {
     const rootDir = await tempRoot();
     const sourceDir = path.join(rootDir, "source");
