@@ -1,12 +1,12 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { App } from "../src/App.jsx";
 import { ImportResult } from "../src/sections/StorageSection.jsx";
 import { Markdown } from "../src/markdown.jsx";
-import { lastCheckLabel } from "../src/validation.js";
+import { lastCheckLabel, sectionStatus } from "../src/validation.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,6 +41,7 @@ function fakeBackend({ hasKey = true, update = UP_TO_DATE, checkResult = AVAILAB
     config: {
       port: 5173, data_dir: null, cache_dir: null, allowed_hosts: [], launch_at_login: false, start_hidden: false,
       overrides: [], provider: "openai", google_drive: { client_id: "", redirect_uri: null, folder_id: "" }, open_wardrobe_in: "window",
+      remote_access: false,
     },
     data_dir: "/u/data", cache_dir: "/u/cache", default_data_dir: "/u/data", default_cache_dir: "/u/cache",
     default_port: 5173, config_file: "/u/config.json",
@@ -82,6 +83,8 @@ function fakeBackend({ hasKey = true, update = UP_TO_DATE, checkResult = AVAILAB
         updateStatus = { ...updateStatus, state: "ready", version: updateStatus.version };
         return updateStatus;
       case "open_help": return null;
+      case "open_wardrobe": return null;
+      case "reveal_location": return null;
       case "tailscale_status": return { state: "notInstalled", enabled: false, port: 5173, served: false, funnel: false, magicDns: false, https: false, online: false, url: null, message: null, health: [] };
       case "cache_status": return { cache_dir: "/u/cache", transformers: { path: "/u/cache/transformers", exists: false, bytes: 0 }, drapes: { path: "/u/cache/drapes", exists: false, bytes: 0 } };
       case "set_config": {
@@ -121,7 +124,7 @@ function byText(selector, text) {
 
 /** A rail button by its label (ignoring a badge next to it). */
 function railItem(label) {
-  return [...container.querySelectorAll("button.rail__item")].find((node) => node.firstChild?.textContent.trim() === label);
+  return [...container.querySelectorAll("button.rail__item")].find((node) => node.querySelector(".rail__label")?.textContent.trim() === label);
 }
 
 async function click(node) {
@@ -153,7 +156,7 @@ describe("control panel", () => {
   it("shows a key as Set with its hint and never the value", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "AI provider"));
+    await click(railItem("AI provider"));
 
     const status = container.querySelector('[data-testid="status-OPENAI_API_KEY"]');
     expect(status.textContent).toBe("Set, ends with …ab12");
@@ -175,7 +178,7 @@ describe("control panel", () => {
   it("removes a key after a confirmation", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "AI provider"));
+    await click(railItem("AI provider"));
     await click(byText("button", "Remove"));
     await click(byText(".confirm button", "Remove"));
     expect(backend.calls).toContainEqual(["secret_delete", { name: "OPENAI_API_KEY" }]);
@@ -214,7 +217,7 @@ describe("control panel", () => {
   it("validates overrides before saving", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "AI provider"));
+    await click(railItem("AI provider"));
     const textarea = container.querySelector("#overrides");
     const save = byText("button", "Save overrides");
 
@@ -240,7 +243,7 @@ describe("control panel", () => {
   it("validates the port and shows the matching redirect URI", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "Storage"));
+    await click(railItem("Storage"));
     const input = container.querySelector("#port");
     const form = input.closest("form");
 
@@ -270,10 +273,54 @@ describe("control panel", () => {
     expect(container.textContent).toContain("Port 5174 is in use by another program.");
   });
 
+  it("marks configured sections in the rail", async () => {
+    fakeBackend();
+    await render(<App />);
+    const badge = (label) => railItem(label).querySelector(".badge");
+    expect(badge("AI provider").getAttribute("aria-label")).toBe("OpenAI key set");
+    expect(badge("AI provider").classList.contains("badge--ok")).toBe(true);
+    for (const label of ["Status", "Storage", "Google Drive", "General", "Remote access", "Updates"]) expect(badge(label)).toBeNull();
+  });
+
+  it("flags the AI section while the selected provider has no key", async () => {
+    fakeBackend({ hasKey: false });
+    await render(<App />);
+    const badge = railItem("AI provider").querySelector(".badge");
+    expect(badge.classList.contains("badge--attention")).toBe(true);
+    expect(badge.getAttribute("aria-label")).toBe("OpenAI key missing");
+  });
+
+  it("opens Wardrobe from the rail status line", async () => {
+    const backend = fakeBackend();
+    await render(<App />);
+    await click(container.querySelector("button.rail__status"));
+    expect(backend.calls.map(([cmd]) => cmd)).toContain("open_wardrobe");
+    await act(async () => { await emit("server-state", { state: "starting", port: 5173 }); });
+    await settle();
+    expect(container.querySelector("button.rail__status")).toBeNull();
+    expect(container.querySelector(".rail__footer").getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("copies a folder path on click and reveals it with the folder icon", async () => {
+    const backend = fakeBackend();
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await render(<App />);
+    await click(railItem("Status"));
+    const row = [...container.querySelectorAll(".path-row")].find((node) => node.textContent.includes("Data directory"));
+    expect(byText("button", "Reveal")).toBeUndefined();
+    await click(row.querySelector("button.path-copy"));
+    expect(writeText).toHaveBeenCalledWith("/u/data");
+    expect(row.querySelector(".path-row__copied").textContent).toContain("Copied");
+    const reveal = row.querySelector('button[aria-label="Show in Explorer"]');
+    await click(reveal);
+    expect(backend.calls).toContainEqual(["reveal_location", { location: "data" }]);
+  });
+
   it("renders the remote access section (details in remote.test.jsx)", async () => {
     fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "Remote access"));
+    await click(railItem("Remote access"));
     expect(container.textContent).not.toContain("Coming in a later version.");
     expect(container.querySelector('[data-testid="tailscale-state"]').textContent).toBe("Tailscale is not installed on this computer.");
   });
@@ -283,7 +330,7 @@ describe("updates", () => {
   it("checks on demand and offers the new version with its notes", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(byText("button.rail__item", "Updates"));
+    await click(railItem("Updates"));
     expect(container.querySelector('[data-testid="current-version"]').textContent).toBe("v1.0.0");
     expect(container.textContent).toContain("Wardrobe is up to date.");
     expect(container.querySelector('[data-testid="last-check"]').textContent).toBe("Not checked yet");
@@ -344,7 +391,7 @@ describe("updates", () => {
     } finally {
       window.location.hash = "";
     }
-    await click(byText("button.rail__item", "Status"));
+    await click(railItem("Status"));
     expect(container.querySelector("#updates-title")).toBeNull();
     await act(async () => { await emit("show-section", "updates"); });
     await settle();
@@ -359,6 +406,28 @@ describe("updates", () => {
     await settle();
     expect(container.textContent).toContain("Wardrobe v1.0.1 is available");
     expect(byText("button", "Check for updates").disabled).toBe(false);
+  });
+
+  it("decides the rail badges", () => {
+    const secrets = (present) => Object.fromEntries(present.map((name) => [name, { present: true }]));
+    const config = (patch = {}) => ({ config: { provider: null, google_drive: { client_id: "", folder_id: "" }, remote_access: false, ...patch } });
+    // Loading: no badge at all.
+    expect(sectionStatus("ai", {})).toBeNull();
+    // Only the selected provider's key counts; Gemini takes TEST or PROD.
+    expect(sectionStatus("ai", { config: config(), secrets: secrets(["OPENAI_API_KEY"]) }).kind).toBe("ok");
+    expect(sectionStatus("ai", { config: config({ provider: "openrouter" }), secrets: secrets(["OPENAI_API_KEY"]) }).kind).toBe("attention");
+    expect(sectionStatus("ai", { config: config({ provider: "gemini" }), secrets: secrets(["GEMINI_API_KEY_TEST"]) }).kind).toBe("ok");
+    // Drive is optional: nothing set means no badge, some set means attention.
+    expect(sectionStatus("drive", { config: config(), secrets: {} })).toBeNull();
+    const partial = config({ google_drive: { client_id: "id.apps.googleusercontent.com", folder_id: "" } });
+    expect(sectionStatus("drive", { config: partial, secrets: {} }).kind).toBe("attention");
+    const full = config({ google_drive: { client_id: "id.apps.googleusercontent.com", folder_id: "folder123" } });
+    expect(sectionStatus("drive", { config: full, secrets: secrets(["GOOGLE_DRIVE_CLIENT_SECRET"]) }).kind).toBe("ok");
+    expect(sectionStatus("remote", { config: config({ remote_access: true }) }).kind).toBe("ok");
+    expect(sectionStatus("status", { server: { state: "running" } })).toBeNull();
+    expect(sectionStatus("status", { server: { state: "failed" } }).kind).toBe("error");
+    expect(sectionStatus("storage", { config: config(), secrets: {} })).toBeNull();
+    expect(sectionStatus("general", { config: config(), secrets: {} })).toBeNull();
   });
 
   it("words the last-check line", () => {

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import * as api from "../api.js";
 import { ErrorText, Section, SecretField } from "../components.jsx";
 import { useAction } from "../hooks.js";
-import { validateClientId, validateFolderId, validateRedirectUri } from "../validation.js";
+import { driveStatus, validateClientId, validateFolderId, validateRedirectUri } from "../validation.js";
 
 export function DriveSection({ config, secrets, onConfigChanged, onSecretsChanged }) {
   const drive = config?.config?.google_drive ?? { client_id: "", redirect_uri: null, folder_id: "" };
@@ -29,8 +29,7 @@ export function DriveSection({ config, secrets, onConfigChanged, onSecretsChange
   const changed = clientId.trim() !== drive.client_id
     || redirectValue !== (drive.redirect_uri ?? "")
     || folderId.trim() !== drive.folder_id;
-  const secretPresent = Boolean(secrets?.GOOGLE_DRIVE_CLIENT_SECRET?.present);
-  const complete = Boolean(drive.client_id && drive.folder_id && secretPresent);
+  const complete = driveStatus(config, secrets) === "complete";
 
   const save = (event) => {
     event.preventDefault();

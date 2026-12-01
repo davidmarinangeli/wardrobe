@@ -158,6 +158,54 @@ export function formatUptime(seconds) {
   return `${total} s`;
 }
 
+/**
+ * The Google Drive setup: "complete" with client ID, folder ID and client
+ * secret, "partial" with some of them, "empty" with none (the feature is
+ * optional). The redirect URI has a default, so it does not count.
+ */
+export function driveStatus(config, secrets) {
+  const drive = config?.config?.google_drive;
+  const parts = [drive?.client_id, drive?.folder_id, secrets?.GOOGLE_DRIVE_CLIENT_SECRET?.present].map(Boolean);
+  if (parts.every(Boolean)) return "complete";
+  return parts.some(Boolean) ? "partial" : "empty";
+}
+
+/**
+ * The badge next to a section in the rail, or null for none:
+ * `{ kind: "ok" | "attention" | "error" | "info", label, text? }`.
+ * A check ("ok") means everything the section needs is set; sections with
+ * nothing required (Storage, General) never get one. Null while the data
+ * is still loading, so nothing flashes at launch.
+ */
+export function sectionStatus(id, { config, secrets, server, updates } = {}) {
+  switch (id) {
+    case "status":
+      return server?.state === "failed" ? { kind: "error", label: "Server failed" } : null;
+    case "ai": {
+      if (!config || !secrets) return null;
+      // Same rule as secrets::has_provider_key: only the selected provider's key counts.
+      const provider = PROVIDERS.find((p) => p.id === (config.config?.provider ?? DEFAULT_PROVIDER));
+      if (!provider) return { kind: "attention", label: "Choose a provider" };
+      if (provider.keys.some((name) => secrets[name]?.error)) return { kind: "attention", label: "The keychain could not be read" };
+      return provider.keys.some((name) => secrets[name]?.present)
+        ? { kind: "ok", label: `${provider.label} key set` }
+        : { kind: "attention", label: `${provider.label} key missing` };
+    }
+    case "drive": {
+      if (!config || !secrets) return null;
+      const drive = driveStatus(config, secrets);
+      if (drive === "complete") return { kind: "ok", label: "Google Drive configured" };
+      return drive === "partial" ? { kind: "attention", label: "Google Drive is partly configured" } : null;
+    }
+    case "remote":
+      return config?.config?.remote_access ? { kind: "ok", label: "Remote access on" } : null;
+    case "updates":
+      return updates?.state === "available" && !updates.skipped ? { kind: "info", label: "update available", text: "1" } : null;
+    default:
+      return null;
+  }
+}
+
 export function stateLabel(state) {
   switch (state?.state) {
     case "running": return state.adopted ? `Running on port ${state.port} (server started outside the app)` : `Running on port ${state.port}`;

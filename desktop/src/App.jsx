@@ -3,7 +3,10 @@
 // back only as { present, hint }.
 import { useCallback, useEffect, useState } from "react";
 import * as api from "./api.js";
+import appIcon from "../src-tauri/icons/128x128.png";
+import { StatusBadge } from "./components.jsx";
 import { useServerState, useUpdateStatus } from "./hooks.js";
+import { Icon } from "./icons.jsx";
 import { AiSection } from "./sections/AiSection.jsx";
 import { DriveSection } from "./sections/DriveSection.jsx";
 import { GeneralSection } from "./sections/GeneralSection.jsx";
@@ -11,7 +14,7 @@ import { RemoteSection } from "./sections/RemoteSection.jsx";
 import { StatusSection } from "./sections/StatusSection.jsx";
 import { StorageSection } from "./sections/StorageSection.jsx";
 import { UpdatesSection } from "./sections/UpdatesSection.jsx";
-import { stateLabel } from "./validation.js";
+import { sectionStatus, stateLabel } from "./validation.js";
 
 export const SECTIONS = [
   { id: "status", label: "Status" },
@@ -73,7 +76,7 @@ export function App() {
   }, [server?.state, server?.port]);
 
   const firstLaunch = Boolean(info && !info.has_provider_key);
-  const updateOffered = updates?.state === "available" && !updates.skipped;
+  const running = server?.state === "running";
   const props = {
     server, info, config, secrets,
     onConfigChanged: refreshConfig,
@@ -84,8 +87,11 @@ export function App() {
     <div className="layout">
       <nav className="rail" aria-label="Settings sections">
         <div className="rail__brand">
-          <strong>Wardrobe</strong>
-          <span className="muted">{info ? `Version ${info.version}` : ""}</span>
+          <img className="rail__logo" src={appIcon} alt="" width="36" height="36" />
+          <div className="rail__brand-text">
+            <strong>Wardrobe</strong>
+            <span className="rail__version">{info ? `Version ${info.version}` : " "}</span>
+          </div>
         </div>
         <ul>
           {SECTIONS.map((item) => (
@@ -96,14 +102,23 @@ export function App() {
                 aria-current={section === item.id ? "page" : undefined}
                 onClick={() => setSection(item.id)}
               >
-                {item.label}
-                {item.id === "ai" && firstLaunch && <span className="badge" aria-label="needs a key">!</span>}
-                {item.id === "updates" && updateOffered && <span className="badge badge--info" aria-label="update available">1</span>}
+                <span className={`rail__tile tile--${item.id}`}><Icon name={item.id} size={14} /></span>
+                <span className="rail__label">{item.label}</span>
+                <StatusBadge status={sectionStatus(item.id, { config, secrets, server, updates })} />
               </button>
             </li>
           ))}
         </ul>
-        <p className={`rail__status status-${server?.state || "unknown"}`} aria-live="polite">{stateLabel(server)}</p>
+        {/* The live region stays put while its content switches between a button and plain text. */}
+        <div className="rail__footer" aria-live="polite">
+          {running ? (
+            <button type="button" className="rail__status status-running" title="Open Wardrobe" onClick={() => api.openWardrobe().catch(() => {})}>
+              {stateLabel(server)}
+            </button>
+          ) : (
+            <p className={`rail__status status-${server?.state || "unknown"}`}>{stateLabel(server)}</p>
+          )}
+        </div>
       </nav>
       <main className="content">
         {loadError && <p className="error" role="alert">{loadError}</p>}

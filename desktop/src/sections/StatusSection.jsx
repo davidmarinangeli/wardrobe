@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "../api.js";
 import { ErrorText, PathRow, Section } from "../components.jsx";
-import { useAction } from "../hooks.js";
+import { useAction, useCopy } from "../hooks.js";
 import { formatUptime, stateLabel } from "../validation.js";
 
 const LOG_LINES = 500;
@@ -10,7 +10,6 @@ export function StatusSection({ server, config, info }) {
   const [health, setHealth] = useState(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logs, setLogs] = useState([]);
-  const [copied, setCopied] = useState(false);
   const { pending, error, run } = useAction();
   const running = server?.state === "running";
 
@@ -27,15 +26,8 @@ export function StatusSection({ server, config, info }) {
   useEffect(() => { if (logsOpen) loadLogs(); }, [logsOpen, server, loadLogs]);
 
   const logText = logs.map((line) => `${line.time} ${line.stream} | ${line.text}`).join("\n");
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(logText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setCopied(false);
-    }
-  };
+  const { copied, copy: copyText } = useCopy();
+  const copy = () => copyText(logText).catch(() => {});
 
   return (
     <Section id="status" title="Status">
@@ -65,8 +57,8 @@ export function StatusSection({ server, config, info }) {
       </div>
 
       <div className="card">
-        <PathRow label="Data directory" path={config?.data_dir} location="data" />
-        <PathRow label="Cache directory" path={config?.cache_dir} location="cache" />
+        <PathRow label="Data directory" path={config?.data_dir} location="data" platform={info?.platform} />
+        <PathRow label="Cache directory" path={config?.cache_dir} location="cache" platform={info?.platform} />
         {info?.sidecar_mode === "dev" && <p className="muted">Development build: the server runs from the repository with node from PATH.</p>}
       </div>
 

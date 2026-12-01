@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "./api.js";
 
 /** The server state, kept current by the `server-state` event. */
@@ -46,4 +46,28 @@ export function useAction() {
     }
   }, []);
   return { pending, error, setError, run };
+}
+
+/**
+ * Copies text to the clipboard: `copy(text)` resolves to true when it worked,
+ * and `copied` stays true for `ms` afterwards (for a "Copied" message).
+ * A failure is thrown to the caller.
+ */
+export function useCopy(ms = 1500) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef(null);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = useCallback(async (text) => {
+    clearTimeout(timer.current);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (failure) {
+      setCopied(false);
+      throw failure;
+    }
+    setCopied(true);
+    timer.current = setTimeout(() => setCopied(false), ms);
+    return true;
+  }, [ms]);
+  return { copied, copy };
 }

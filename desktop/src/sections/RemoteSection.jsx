@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api.js";
 import { ErrorText, Section } from "../components.jsx";
-import { useAction } from "../hooks.js";
+import { useAction, useCopy } from "../hooks.js";
 import { QrCode } from "../qr.jsx";
 
 export const REMOTE_EXPLANATION = "Anyone logged into your tailnet can open Wardrobe at this address. Keys and settings stay on this computer.";
@@ -30,7 +30,6 @@ function seconds(ms) {
 export function RemoteSection({ info, onConfigChanged }) {
   const [status, setStatus] = useState(null);
   const [health, setHealth] = useState(null);
-  const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const { pending, error, setError, run } = useAction();
   // Ignores a health result that arrives after remote access was turned off
@@ -84,15 +83,8 @@ export function RemoteSection({ info, onConfigChanged }) {
     await onConfigChanged?.();
   });
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(status.url);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch (failure) {
-      setError(`Copy failed: ${api.errorText(failure)}`);
-    }
-  };
+  const { copied, copy: copyText } = useCopy(2000);
+  const copy = () => copyText(status.url).catch((failure) => setError(`Copy failed: ${api.errorText(failure)}`));
 
   const help = (topic) => api.openHelp(topic).catch((failure) => setError(api.errorText(failure)));
   const canToggle = !pending && status && (enabled || connected);

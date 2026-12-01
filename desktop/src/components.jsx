@@ -1,6 +1,8 @@
 // Small building blocks shared by the sections.
 import { useState } from "react";
 import * as api from "./api.js";
+import { useCopy } from "./hooks.js";
+import { Icon } from "./icons.jsx";
 import { secretLabel, validateSecretValue } from "./validation.js";
 
 export function Section({ id, title, intro, children }) {
@@ -18,25 +20,55 @@ export function ErrorText({ children }) {
   return <p className="error" role="alert">{children}</p>;
 }
 
-/** A path with a Reveal button (opens the folder in Finder or Explorer). */
-export function PathRow({ label, path, location, children }) {
+/** "Show in Finder", "Show in Explorer", or "Open folder" elsewhere. */
+export function revealLabel(platform) {
+  if (platform === "macos") return "Show in Finder";
+  if (platform === "windows") return "Show in Explorer";
+  return "Open folder";
+}
+
+/**
+ * One of the app's folders: clicking the path copies it, the folder icon
+ * opens it in Finder or Explorer. `children` are extra actions below it.
+ */
+export function PathRow({ label, path, location, platform, children }) {
   const [error, setError] = useState("");
+  const { copied, copy } = useCopy();
+  const reveal = revealLabel(platform);
+  const copyPath = () => copy(path).then(() => setError(""), (failure) => setError(`Copy failed: ${api.errorText(failure)}`));
+  const open = () => api.revealLocation(location).then(() => setError(""), (failure) => setError(api.errorText(failure)));
+
   return (
     <div className="path-row">
-      <div className="path-row__text">
+      <div className="path-row__head">
         <span className="field-label">{label}</span>
-        <code className="path">{path || "…"}</code>
+        <span className="path-row__copied" aria-live="polite">{copied && <><Icon name="check" size={12} strokeWidth={2.5} /> Copied</>}</span>
       </div>
-      <div className="actions">
+      <div className="path-row__line">
+        <button type="button" className="path-copy" disabled={!path} title="Copy the path" onClick={copyPath}>
+          <code className="path">{path || "…"}</code>
+          <Icon name="copy" size={13} />
+        </button>
         {location && (
-          <button type="button" className="secondary" onClick={() => api.revealLocation(location).then(() => setError(""), (e) => setError(api.errorText(e)))}>
-            Reveal
+          <button type="button" className="icon-button" aria-label={reveal} title={reveal} onClick={open}>
+            <Icon name="folder" size={16} />
           </button>
         )}
-        {children}
       </div>
+      {children && <div className="actions">{children}</div>}
       <ErrorText>{error}</ErrorText>
     </div>
+  );
+}
+
+/** The small round badge next to a rail item (see `sectionStatus`). */
+export function StatusBadge({ status }) {
+  if (!status) return null;
+  const glyph = status.text ?? <Icon name={status.kind === "ok" ? "check" : "alert"} size={11} strokeWidth={3} />;
+  return (
+    <span className={`badge badge--${status.kind}`} role="img" aria-label={status.label} title={status.label}>
+      {glyph}
+    </span>
   );
 }
 

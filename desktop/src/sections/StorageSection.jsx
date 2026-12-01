@@ -4,18 +4,18 @@ import { ErrorText, PathRow, Section } from "../components.jsx";
 import { useAction } from "../hooks.js";
 import { defaultRedirectUri, formatBytes, validatePort } from "../validation.js";
 
-export function StorageSection({ config, onConfigChanged }) {
+export function StorageSection({ config, info, onConfigChanged }) {
   return (
     <Section id="storage" title="Storage">
-      <DataDirectory config={config} onConfigChanged={onConfigChanged} />
+      <DataDirectory config={config} platform={info?.platform} onConfigChanged={onConfigChanged} />
       <ImportData config={config} />
-      <Cache config={config} />
+      <Cache config={config} platform={info?.platform} />
       <PortSetting config={config} onConfigChanged={onConfigChanged} />
     </Section>
   );
 }
 
-function DataDirectory({ config, onConfigChanged }) {
+function DataDirectory({ config, platform, onConfigChanged }) {
   const [candidate, setCandidate] = useState(null);
   const { pending, error, run } = useAction();
   const custom = Boolean(config?.config?.data_dir);
@@ -32,7 +32,7 @@ function DataDirectory({ config, onConfigChanged }) {
 
   return (
     <div className="card">
-      <PathRow label="Data directory" path={config?.data_dir} location="data">
+      <PathRow label="Data directory" path={config?.data_dir} location="data" platform={platform}>
         <button type="button" className="secondary" disabled={Boolean(pending)} onClick={choose}>Change…</button>
         {custom && <button type="button" className="secondary" disabled={Boolean(pending)} onClick={() => apply("")}>Use default</button>}
       </PathRow>
@@ -122,7 +122,7 @@ function ImportData({ config }) {
   );
 }
 
-function Cache({ config }) {
+function Cache({ config, platform }) {
   const [status, setStatus] = useState(null);
   const [confirm, setConfirm] = useState(false);
   const { pending, error, run } = useAction();
@@ -136,7 +136,7 @@ function Cache({ config }) {
 
   return (
     <div className="card">
-      <PathRow label="Cache directory" path={config?.cache_dir} location="cache" />
+      <PathRow label="Cache directory" path={config?.cache_dir} location="cache" platform={platform} />
       <dl className="facts">
         <dt>Background-removal model</dt><dd>{status ? (status.transformers.exists ? formatBytes(status.transformers.bytes) : "Not downloaded") : "…"}</dd>
         <dt>Drape portraits</dt><dd>{status ? formatBytes(status.drapes.bytes) : "…"}</dd>
