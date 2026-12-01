@@ -79,7 +79,7 @@ fn config_view(state: &AppState) -> ConfigView {
         cache_dir: config.effective_cache_dir(&state.dirs),
         default_data_dir: state.dirs.default_data_dir(),
         default_cache_dir: state.dirs.default_cache_dir(),
-        default_port: crate::config::DEFAULT_PORT,
+        default_port: state.default_port,
         config_file: state.dirs.store_file(),
         config,
     }

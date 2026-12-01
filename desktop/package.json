@@ -9,6 +9,7 @@
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",
+    "build:dev": "tauri build --bundles app --config src-tauri/tauri.dev.conf.json",
     "prepare:app": "node scripts/prepare.mjs",
     "bundle-server": "node scripts/bundle-server.mjs",
     "install-native": "node scripts/install-native.mjs",

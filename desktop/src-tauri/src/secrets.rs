@@ -2,8 +2,8 @@
 //!
 //! The app stores them in the OS keychain (macOS Keychain, Windows Credential
 //! Manager) through `KeyringSecretStore`: one entry per name, under the
-//! service `KEYRING_SERVICE`. `MemorySecretStore` is a session-only store for
-//! tests and for `WARDROBE_DESKTOP_SECRETS=memory`.
+//! service `keyring_service(identifier)`. `MemorySecretStore` is a
+//! session-only store for tests and for `WARDROBE_DESKTOP_SECRETS=memory`.
 //!
 //! Values never travel back to the frontend: only presence and a hint.
 
@@ -67,14 +67,18 @@ pub struct SecretStatus {
     pub error: Option<String>,
 }
 
-/// Keychain service of every entry. On macOS the bundle identifier is part of
-/// it, so the entries are scoped to this app in Keychain Access. It must never
+/// Keychain service of every entry for the app with bundle identifier
+/// `identifier`. On macOS the identifier is part of it, so the entries are
+/// scoped to this app in Keychain Access, and a testing build with its own
+/// identifier never sees the release's keys. The release's value must never
 /// change: a reinstall or an update finds the keys again through it.
-pub const KEYRING_SERVICE: &str = if cfg!(target_os = "macos") {
-    "wardrobe (app.wardrobe.desktop)"
-} else {
-    "wardrobe"
-};
+pub fn keyring_service(identifier: &str) -> String {
+    if cfg!(target_os = "macos") || identifier != crate::config::PROD_IDENTIFIER {
+        format!("wardrobe ({identifier})")
+    } else {
+        "wardrobe".into()
+    }
+}
 
 /// `WARDROBE_DESKTOP_SECRETS=memory` keeps secrets in memory for the session
 /// instead of the keychain (manual tests on a machine whose keychain must not
@@ -316,10 +320,24 @@ mod tests {
         assert_eq!(hint("abcdefgh"), "…efgh");
     }
 
+    #[test]
+    fn keyring_service_of_the_release_never_changes() {
+        let release = keyring_service(crate::config::PROD_IDENTIFIER);
+        if cfg!(target_os = "macos") {
+            assert_eq!(release, "wardrobe (app.wardrobe.desktop)");
+        } else {
+            assert_eq!(release, "wardrobe");
+        }
+        assert_eq!(
+            keyring_service("app.wardrobe.desktop.dev"),
+            "wardrobe (app.wardrobe.desktop.dev)"
+        );
+    }
+
     /// The keyring crate's mock store: process-wide, never the real keychain.
     fn mock_keyring() -> KeyringSecretStore {
         keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
-        KeyringSecretStore::new(KEYRING_SERVICE)
+        KeyringSecretStore::new(keyring_service(crate::config::PROD_IDENTIFIER))
     }
 
     #[test]

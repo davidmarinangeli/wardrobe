@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import * as api from "../api.js";
 import { ErrorText, PathRow, Section } from "../components.jsx";
 import { useAction } from "../hooks.js";
-import { defaultRedirectUri, formatBytes, validatePort } from "../validation.js";
+import { DEFAULT_PORT, defaultRedirectUri, formatBytes, validatePort } from "../validation.js";
 
 export function StorageSection({ config, info, onConfigChanged }) {
   return (
@@ -160,7 +160,8 @@ function Cache({ config, platform }) {
 }
 
 export function PortSetting({ config, onConfigChanged }) {
-  const saved = config?.config?.port ?? config?.default_port ?? 5173;
+  const defaultPort = config?.default_port ?? DEFAULT_PORT;
+  const saved = config?.config?.port ?? defaultPort;
   const [text, setText] = useState(String(saved));
   const { pending, error, run } = useAction();
   useEffect(() => { setText(String(saved)); }, [saved]);
@@ -184,13 +185,13 @@ export function PortSetting({ config, onConfigChanged }) {
       <div className="inline-form">
         <input id="port" inputMode="numeric" value={text} onChange={(event) => setText(event.target.value)} aria-invalid={Boolean(invalid)} className="narrow" />
         <button type="submit" disabled={Boolean(invalid) || !changed || Boolean(pending)}>{pending ? "Restarting…" : "Save"}</button>
-        {saved !== (config?.default_port ?? 5173) && (
-          <button type="button" className="secondary" disabled={Boolean(pending)} onClick={() => setText(String(config?.default_port ?? 5173))}>Default</button>
+        {saved !== defaultPort && (
+          <button type="button" className="secondary" disabled={Boolean(pending)} onClick={() => setText(String(defaultPort))}>Default</button>
         )}
       </div>
       {invalid && <p className="error" data-testid="port-error">{invalid}</p>}
       <p className="muted">
-        Default 5173. Wardrobe never picks another port on its own. The Google Drive redirect URI must match the port:
+        Default {defaultPort}. Wardrobe never picks another port on its own. The Google Drive redirect URI must match the port:
         with {port ?? saved} it is <code>{defaultRedirectUri(port ?? saved)}</code>, which you register in Google Cloud Console.
       </p>
       <ErrorText>{error}</ErrorText>

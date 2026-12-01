@@ -103,6 +103,9 @@ pub struct AppState {
     pub secrets: Box<dyn SecretStore>,
     /// True for the OS keychain, false for the session-only memory store.
     pub secrets_persistent: bool,
+    /// The port when none is configured: 5173 for the release, 5174 for any
+    /// other bundle identifier (see `config::default_port`).
+    pub default_port: u16,
     config: Mutex<DesktopConfig>,
     /// Serializes server lifecycle operations (start, restart, stop-run-start),
     /// so a restart requested meanwhile (a key, a setting, the Restart button)
@@ -481,8 +484,9 @@ fn reconcile_remote_access(app: &AppHandle) {
 }
 
 /// The secret store: the OS keychain, or the session-only memory store when
-/// `WARDROBE_DESKTOP_SECRETS=memory`.
-fn secret_store() -> (Box<dyn SecretStore>, bool) {
+/// `WARDROBE_DESKTOP_SECRETS=memory`. Keychain entries are scoped to the
+/// bundle `identifier`.
+fn secret_store(identifier: &str) -> (Box<dyn SecretStore>, bool) {
     let memory = std::env::var(secrets::SECRETS_BACKEND_ENV)
         .map(|v| v.eq_ignore_ascii_case("memory"))
         .unwrap_or(false);
@@ -494,7 +498,9 @@ fn secret_store() -> (Box<dyn SecretStore>, bool) {
         (Box::new(MemorySecretStore::default()), false)
     } else {
         (
-            Box::new(KeyringSecretStore::new(secrets::KEYRING_SERVICE)),
+            Box::new(KeyringSecretStore::new(secrets::keyring_service(
+                identifier,
+            ))),
             true,
         )
     }
@@ -778,10 +784,12 @@ pub fn run() {
             if let Some(warning) = &log_warning {
                 log::warn!("{warning}");
             }
+            let identifier = app.config().identifier.clone();
+            let default_port = config::default_port(&identifier);
             let store = app.store(dirs.store_file())?;
             let entries = store.entries();
             let (config, warnings) =
-                DesktopConfig::from_entries(entries.iter().map(|(k, v)| (k, v)));
+                DesktopConfig::from_entries(entries.iter().map(|(k, v)| (k, v)), default_port);
             for warning in warnings {
                 log::warn!("{warning}");
             }
@@ -831,13 +839,14 @@ pub fn run() {
                 logs,
                 Timing::default(),
             );
-            let (secret_store, secrets_persistent) = secret_store();
+            let (secret_store, secrets_persistent) = secret_store(&identifier);
             app.manage(AppState {
                 sidecar: manager.clone(),
                 dirs,
                 layout,
                 secrets: secret_store,
                 secrets_persistent,
+                default_port,
                 config: Mutex::new(config),
                 lifecycle: Mutex::new(()),
                 remote: Mutex::new(()),
@@ -846,9 +855,11 @@ pub fn run() {
             let tray = windows::build_tray(&handle)?;
             app.manage(tray);
 
+            // A build without update endpoints (the testing build) never
+            // checks on its own: it must not update to the release.
             let auto_check = updates::auto_check_enabled(
                 std::env::var(updates::AUTO_CHECK_ENV).ok().as_deref(),
-                !cfg!(debug_assertions),
+                !cfg!(debug_assertions) && updates::endpoints_configured(app.config()),
             );
             let mut update_core = UpdateCore::new(
                 app.package_info().version.to_string(),

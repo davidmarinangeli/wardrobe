@@ -80,6 +80,44 @@ write is git-ignored.
 Not named `prepare` on purpose: npm runs a script called `prepare` on every
 `npm install`, and this one downloads Node and builds the whole app.
 
+## Testing build (Wardrobe Dev)
+
+`src-tauri/tauri.dev.conf.json` turns a local build into **Wardrobe Dev**, a
+separate app that runs next to an installed release on the same computer:
+
+```bash
+cd desktop
+npm run prepare:app      # when the web app, server or Node changed
+npm run build:dev        # tauri build --bundles app --config src-tauri/tauri.dev.conf.json
+```
+
+The app lands in `src-tauri/target/release/bundle/macos/Wardrobe Dev.app`;
+copy it to `/Applications`. The overlay changes only the name, the identifier
+(`app.wardrobe.desktop.dev`), the icons (`icons-dev/`) and empties
+`plugins.updater.endpoints`; the version stays the root `package.json` one.
+Everything else follows from the identifier:
+
+| What | Release | Wardrobe Dev |
+| --- | --- | --- |
+| Data, `config.json`, cache, logs, window state | `…/app.wardrobe.desktop` | `…/app.wardrobe.desktop.dev` (same parents as in "Where things live") |
+| Keychain service | `wardrobe (app.wardrobe.desktop)` (Windows: `wardrobe`) | `wardrobe (app.wardrobe.desktop.dev)` |
+| Default port | 5173 | 5174 (`config::default_port`; a port saved in Settings still wins) |
+| Launch at login | `~/Library/LaunchAgents/Wardrobe.plist` | `~/Library/LaunchAgents/Wardrobe Dev.plist` |
+| Updates | `latest.json` of the GitHub release | off: no endpoints, no automatic checks, a manual check says so |
+
+The two never share keys or data. To try Wardrobe Dev on a copy of the real
+wardrobe, quit the release and use **Settings › Storage › Import existing
+data…** in Wardrobe Dev with `~/Library/Application Support/app.wardrobe.desktop/data`.
+The import does not copy `.google-drive/`, so Wardrobe Dev starts without
+Google Drive: do not connect it to the release's archive folder (use another
+folder, and register `http://localhost:5174/api/google-drive/oauth/callback`
+in Google Cloud Console). Remote access uses `https://<machine>.ts.net/` for
+both apps: the last one that turns it on gets it, and turning it off in one
+never removes the other's rule (different ports).
+
+`npm run tauri dev -- --config src-tauri/tauri.dev.conf.json` runs a debug
+build on the Wardrobe Dev directories too, instead of the release's.
+
 ## Changing the Node version
 
 Edit `node-version.txt` (one line, for example `24.22.3`) and run
@@ -144,7 +182,8 @@ used for CI or development.
 ## Where things live
 
 Identifier: `app.wardrobe.desktop`. It must never change: the store location,
-the data directory and (Feature 04) the keychain entries are keyed on it.
+the data directory and (Feature 04) the keychain entries are keyed on it. The
+testing build uses `app.wardrobe.desktop.dev` instead (see "Testing build").
 
 | What | macOS | Windows |
 | --- | --- | --- |

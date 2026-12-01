@@ -15,6 +15,22 @@ use crate::secrets;
 pub const STORE_FILE: &str = "config.json";
 pub const DEFAULT_PORT: u16 = 5173;
 
+/// The release's bundle identifier. Every other identifier (the testing
+/// build's `app.wardrobe.desktop.dev`) is a separate app on the same computer.
+pub const PROD_IDENTIFIER: &str = "app.wardrobe.desktop";
+/// The default port of any build that is not the release, so it can run
+/// next to an installed release.
+pub const DEV_PORT: u16 = 5174;
+
+/// The default port for the app with bundle identifier `identifier`.
+pub fn default_port(identifier: &str) -> u16 {
+    if identifier == PROD_IDENTIFIER {
+        DEFAULT_PORT
+    } else {
+        DEV_PORT
+    }
+}
+
 /// `AI_PROVIDER` values the server understands.
 pub const PROVIDERS: [&str; 4] = ["openai", "openrouter", "gemini", "minimax"];
 
@@ -250,10 +266,16 @@ impl DesktopConfig {
 
     /// Builds a config from store entries. Unknown keys are ignored; a known
     /// key with an invalid value keeps the default and yields a warning.
+    /// `default_port` is the port when none is stored (see [`default_port`]).
     pub fn from_entries<'a>(
         entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+        default_port: u16,
     ) -> (Self, Vec<String>) {
-        let mut current = match serde_json::to_value(Self::default()) {
+        let defaults = Self {
+            port: default_port,
+            ..Self::default()
+        };
+        let mut current = match serde_json::to_value(&defaults) {
             Ok(Value::Object(map)) => map,
             _ => Map::new(),
         };
@@ -272,7 +294,7 @@ impl DesktopConfig {
                 Err(error) => warnings.push(format!("config.json: ignoring {key}: {error}")),
             }
         }
-        let config = serde_json::from_value(Value::Object(current)).unwrap_or_default();
+        let config = serde_json::from_value(Value::Object(current)).unwrap_or(defaults);
         (config, warnings)
     }
 
@@ -597,7 +619,8 @@ mod tests {
         assert_eq!(patched.remote_host, on.remote_host);
         // An invalid stored name is ignored with a warning.
         let entries = [("remote_host".to_string(), json!("bad host/name"))];
-        let (loaded, warnings) = DesktopConfig::from_entries(entries.iter().map(|(k, v)| (k, v)));
+        let (loaded, warnings) =
+            DesktopConfig::from_entries(entries.iter().map(|(k, v)| (k, v)), DEFAULT_PORT);
         assert_eq!(loaded.remote_host, None);
         assert_eq!(warnings.len(), 1);
     }
@@ -643,11 +666,31 @@ mod tests {
         ] {
             assert!(keys.contains(&key), "missing store key {key}");
         }
-        let (loaded, warnings) = DesktopConfig::from_entries(&entries);
+        let (loaded, warnings) = DesktopConfig::from_entries(&entries, DEFAULT_PORT);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(loaded, config);
         // Order of overrides is preserved.
         assert_eq!(loaded.overrides[0].key, "OPENAI_IMAGE_MODEL");
+    }
+
+    #[test]
+    fn default_port_follows_the_identifier() {
+        assert_eq!(default_port(PROD_IDENTIFIER), 5173);
+        assert_eq!(default_port("app.wardrobe.desktop.dev"), 5174);
+        let none: Map<String, Value> = Map::new();
+        let (config, warnings) = DesktopConfig::from_entries(&none, DEV_PORT);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.port, 5174);
+        assert_eq!(
+            config.effective_drive_redirect_uri(),
+            default_drive_redirect_uri(5174)
+        );
+        // A stored port wins over the build's default.
+        let stored: Map<String, Value> = [("port".to_string(), json!(6000))].into_iter().collect();
+        assert_eq!(DesktopConfig::from_entries(&stored, DEV_PORT).0.port, 6000);
+        // An invalid stored port falls back to the build's default.
+        let invalid: Map<String, Value> = [("port".to_string(), json!(0))].into_iter().collect();
+        assert_eq!(DesktopConfig::from_entries(&invalid, DEV_PORT).0.port, 5174);
     }
 
     #[test]
@@ -664,7 +707,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (config, warnings) = DesktopConfig::from_entries(&entries);
+        let (config, warnings) = DesktopConfig::from_entries(&entries, DEFAULT_PORT);
         assert_eq!(config.port, 5173);
         assert_eq!(config.provider, None);
         assert!(config.start_hidden);

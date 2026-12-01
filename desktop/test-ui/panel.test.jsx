@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { App } from "../src/App.jsx";
-import { ImportResult } from "../src/sections/StorageSection.jsx";
+import { ImportResult, PortSetting } from "../src/sections/StorageSection.jsx";
 import { Markdown } from "../src/markdown.jsx";
 import { lastCheckLabel, sectionStatus } from "../src/validation.js";
 
@@ -471,5 +471,15 @@ describe("import result", () => {
     await render(<ImportResult outcome={{ status: "failed", exitCode: 2, code: "archive_invalid", message: "Not a valid archive", errors: ["No library.json"] }} />);
     expect(container.textContent).toContain("Not a valid archive");
     expect(container.textContent).toContain("No library.json");
+  });
+});
+
+describe("PortSetting", () => {
+  it("shows the build's default port (5174 in the testing build)", async () => {
+    await render(<PortSetting config={{ config: { port: 5174 }, default_port: 5174 }} onConfigChanged={() => {}} />);
+    expect(container.querySelector("#port").value).toBe("5174");
+    expect(container.textContent).toContain("Default 5174.");
+    expect(container.textContent).toContain("http://localhost:5174/api/google-drive/oauth/callback");
+    expect(byText("button", "Default")).toBeUndefined();
   });
 });

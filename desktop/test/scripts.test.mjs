@@ -2,13 +2,13 @@
 // through its pure helpers, install-native through the pruning step.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { bundleServer } from "../scripts/bundle-server.mjs";
 import {
-  DESKTOP_DIR, ESBUILD_EXTERNALS, NATIVE_PACKAGES, REPO_ROOT, TARGETS, hostTarget, nativeDependencyVersions, nodeArchive,
+  DESKTOP_DIR, ESBUILD_EXTERNALS, NATIVE_PACKAGES, REPO_ROOT, TAURI_DIR, TARGETS, hostTarget, nativeDependencyVersions, nodeArchive,
   nodeBinaryPath, parseShasums, pruneNativeModules, readAppVersion, readNodeVersion, serverPackageJson, targetFromArgv, targetInfo,
 } from "../scripts/common.mjs";
 import { isStrippedEnvKey, sidecarEnv } from "../scripts/smoke-sidecar.mjs";
@@ -168,4 +168,22 @@ test("the app version comes from the root package.json", () => {
   assert.match(readAppVersion(), /^\d+\.\d+\.\d+/);
   assert.equal(readAppVersion(REPO_ROOT), readAppVersion());
   assert.equal(targetInfo("aarch64-apple-darwin").exe, "");
+});
+
+test("the testing build is a separate app that never updates to a release", async () => {
+  const read = async (file) => JSON.parse(await readFile(path.join(TAURI_DIR, file), "utf8"));
+  const [base, dev, release] = await Promise.all(["tauri.conf.json", "tauri.dev.conf.json", "tauri.release.conf.json"].map(read));
+  assert.equal(base.identifier, "app.wardrobe.desktop");
+  assert.equal(dev.identifier, `${base.identifier}.dev`);
+  assert.equal(dev.productName, "Wardrobe Dev");
+  assert.ok(!("version" in dev), "the testing build keeps the real version");
+  assert.deepEqual(dev.plugins.updater.endpoints, []);
+  assert.equal(dev.bundle.icon.length, base.bundle.icon.length);
+  for (const icon of dev.bundle.icon) {
+    assert.match(icon, /^icons-dev\//);
+    await readFile(path.join(TAURI_DIR, icon));
+  }
+  for (const key of ["identifier", "productName", "plugins"]) assert.ok(!(key in release), `the release overlay must not set ${key}`);
+  const pkg = JSON.parse(await readFile(path.join(DESKTOP_DIR, "package.json"), "utf8"));
+  assert.match(pkg.scripts["build:dev"], /--config src-tauri\/tauri\.dev\.conf\.json/);
 });

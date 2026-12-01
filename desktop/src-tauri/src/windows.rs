@@ -46,6 +46,17 @@ pub fn is_server_url(url: &Url, port: u16) -> bool {
         && url.port_or_known_default() == Some(port)
 }
 
+/// The app's name from `productName`: "Wardrobe", or "Wardrobe Dev" for the
+/// testing build, in window titles and the tray.
+fn product<R: Runtime>(app: &AppHandle<R>) -> String {
+    app.package_info().name.clone()
+}
+
+/// The tray's status line and tooltip: "Wardrobe: Running on port 5173".
+fn status_label(product: &str, state: &str) -> String {
+    format!("{product}: {state}")
+}
+
 fn show(window: &WebviewWindow) {
     let _ = window.show();
     let _ = window.unminimize();
@@ -76,7 +87,7 @@ pub fn open_wardrobe(app: &AppHandle) -> Result<(), String> {
     let parsed: Url = url.parse().map_err(|e| format!("{e}"))?;
     let opener = app.clone();
     let window = WebviewWindowBuilder::new(app, WARDROBE, WebviewUrl::External(parsed))
-        .title("Wardrobe")
+        .title(product(app))
         .inner_size(1280.0, 860.0)
         .min_inner_size(380.0, 560.0)
         .center()
@@ -126,7 +137,7 @@ pub fn open_control_at(app: &AppHandle, section: Option<&str>) -> Result<(), Str
         None => "index.html".into(),
     };
     let window = WebviewWindowBuilder::new(app, CONTROL, WebviewUrl::App(page.into()))
-        .title("Wardrobe Settings")
+        .title(format!("{} Settings", product(app)))
         // Wide enough for the section rail plus one column of settings.
         .inner_size(780.0, 720.0)
         .min_inner_size(600.0, 480.0)
@@ -172,13 +183,20 @@ pub struct Tray<R: Runtime> {
 }
 
 pub fn build_tray(app: &AppHandle) -> tauri::Result<Tray<Wry>> {
-    let status = MenuItem::with_id(app, "status", "Wardrobe: Starting…", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, MENU_OPEN, "Open Wardrobe", true, None::<&str>)?;
+    let name = product(app);
+    let status = MenuItem::with_id(
+        app,
+        "status",
+        status_label(&name, "Starting…"),
+        false,
+        None::<&str>,
+    )?;
+    let open = MenuItem::with_id(app, MENU_OPEN, format!("Open {name}"), true, None::<&str>)?;
     let browser = MenuItem::with_id(app, MENU_BROWSER, "Open in browser", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?;
     // "Check for updates…", or "Update to vX.Y.Z…" once one is available.
     let updates = MenuItem::with_id(app, MENU_UPDATES, "Check for updates…", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Wardrobe", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, format!("Quit {name}"), true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
@@ -193,7 +211,7 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<Tray<Wry>> {
         ],
     )?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Wardrobe")
+        .tooltip(&name)
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -223,6 +241,8 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<Tray<Wry>> {
                 }
             }
         });
+    // The first `.png` of `bundle.icon` (the `.ico` on Windows), so the
+    // testing build shows its `icons-dev/` icon here too.
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -242,7 +262,7 @@ pub fn update_tray_updates(app: &AppHandle, status: &UpdateStatus) {
 
 /// Updates the tray status line and tooltip.
 pub fn update_tray(app: &AppHandle, state: &ServerState) {
-    let label = format!("Wardrobe: {}", state.label());
+    let label = status_label(&product(app), &state.label());
     if let Some(tray) = app.try_state::<Tray<Wry>>() {
         let _ = tray.status.set_text(&label);
     }
@@ -264,5 +284,13 @@ mod tests {
         assert!(!ok("http://localhost:5174/"));
         assert!(!ok("https://localhost:5173/"));
         assert!(!ok("https://accounts.google.com/o/oauth2/v2/auth"));
+    }
+
+    #[test]
+    fn status_label_names_the_build() {
+        assert_eq!(
+            status_label("Wardrobe Dev", "Starting…"),
+            "Wardrobe Dev: Starting…"
+        );
     }
 }

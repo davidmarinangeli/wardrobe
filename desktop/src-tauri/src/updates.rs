@@ -572,6 +572,19 @@ pub fn remove_stale_installers(
         .collect()
 }
 
+/// True when `plugins.updater.endpoints` lists at least one URL. The testing
+/// build (`tauri.dev.conf.json`) empties it so it never updates to a release.
+pub fn endpoints_configured(config: &tauri::Config) -> bool {
+    has_endpoints(config.plugins.0.get("updater"))
+}
+
+fn has_endpoints(updater: Option<&serde_json::Value>) -> bool {
+    updater
+        .and_then(|updater| updater.get("endpoints"))
+        .and_then(|endpoints| endpoints.as_array())
+        .is_some_and(|endpoints| !endpoints.is_empty())
+}
+
 /// The plugin's error, in words the panel can show.
 fn describe(error: tauri_plugin_updater::Error) -> String {
     match error {
@@ -631,6 +644,9 @@ impl PluginBackend {
 
 impl UpdateBackend for PluginBackend {
     fn check(&self) -> Result<Option<FoundUpdate>, String> {
+        if !endpoints_configured(self.app.config()) {
+            return Err("Updates are off in this build. Install a newer build by hand.".into());
+        }
         let updater = self
             .app
             .updater_builder()
@@ -1147,6 +1163,17 @@ mod tests {
             assert!(temp.path().join(keep).exists(), "{keep} must stay");
         }
         assert!(remove_stale_installers(&temp.path().join("missing"), "Wardrobe").is_empty());
+    }
+
+    #[test]
+    fn endpoints_configured_needs_a_url() {
+        use serde_json::json;
+        assert!(has_endpoints(Some(
+            &json!({ "endpoints": ["https://example.com/latest.json"] })
+        )));
+        assert!(!has_endpoints(Some(&json!({ "endpoints": [] }))));
+        assert!(!has_endpoints(Some(&json!({ "pubkey": "k" }))));
+        assert!(!has_endpoints(None));
     }
 
     #[test]
