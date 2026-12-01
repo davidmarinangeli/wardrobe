@@ -85,6 +85,8 @@ export function AiSection({ config, secrets, info, onConfigChanged, onSecretsCha
           </div>
         )}
 
+        <p className="muted">Environment variables are not used; add your key here.</p>
+
         {info && !info.secrets_persistent && (
           <p className="warning">Keys are kept for this session only (WARDROBE_DESKTOP_SECRETS=memory). They are lost when Wardrobe quits.</p>
         )}

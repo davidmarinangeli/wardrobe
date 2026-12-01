@@ -112,7 +112,9 @@ npm run start -- <same flags>
 - Unknown flags or positionals print usage on stderr and exit with code `2`. Feature 02 adds the `import-data` subcommand and must turn `allowPositionals` on.
 - On success, stdout gets exactly two lines before anything else the server writes there: `wardrobe-server listening on http://<host>:<port>`, then `READY`. Diagnostics go to stderr.
 - A start failure prints `wardrobe-server failed to start: <reason>` on stderr and exits with code `1`. A busy port gives `Port <n> is already in use on <host>` (error code `EADDRINUSE` from `startServer`). A missing `<dist>/index.html` gives ``Built frontend not found at … Run `npm run build` first or pass --dist.``
-- Shutdown triggers: `SIGINT`, `SIGTERM`, `SIGHUP` (also raised on Windows when the console window closes), `SIGBREAK` (Windows), and the end, close or error of stdin when it is watched. The server prints `wardrobe-server shutting down (<reason>)` to stderr, stops the Drive sync worker (googleDriveApi wraps the preview server's `close()`), closes the HTTP server (idle keep-alive sockets close at once, in-flight requests finish), awaits `drainArchiveWriters()`, and exits `0`. If that takes more than 10 s it exits `1` after printing `wardrobe-server forced exit after 10 s`.
+- Shutdown triggers: `SIGINT`, `SIGTERM`, `SIGHUP` (also raised on Windows when the console window closes), `SIGBREAK` (Windows), and the end, close or error of stdin when it is watched. The server prints `wardrobe-server shutting down (<reason>)` to stderr, then runs `close()` (below) and exits `0`. If that takes more than 10 s it exits `1` after printing `wardrobe-server forced exit after 10 s`; the process exit releases the port anyway.
+- Shutdown order (`close()`): from the first instant every new request gets a `503` with `Connection: close` (see the health answer below); the requests already in flight finish; the Drive sync worker stops (googleDriveApi wraps the preview server's `close()`); `drainArchiveWriters()` waits for every archive writer lease, including the background work tracked with `trackArchivePromise`; only then does the HTTP server close (idle keep-alive sockets at once). So once the port is free the old process has finished with the data folder, and a new server (the desktop app relaunched right away) cannot write the same files at the same time. The writers drain even when the server never listened (a failed `listen`).
+- Writes to stdout and stderr go through `writeLine()`. When the reader of a pipe is gone (the desktop app was killed), Node does not throw: `write()` returns `false` and the stream emits `error` (`EPIPE`) on a later tick, which without a listener is an uncaught exception, exit `1` halfway through the drain. `writeLine()` installs one permanent `error` listener per stream (a failed stdio stream fails every later write too), skips a stream marked broken or `destroyed`, and keeps a `try/catch` only for `SyncWriteStream` (stdio redirected to a file), which throws. `console.*` already ignores these errors.
 
 ### `startServer(options)`
 
@@ -126,11 +128,12 @@ Options: `port`, `host`, `root`, `dataDir`, `cacheDir`, `dist`, `allowedHosts` (
   4. Call every `configurePreviewServer(previewShim)` in order, where `previewShim = { config, middlewares: app, httpServer, resolvedUrls: null, close(), printUrls(), bindCLIShortcuts() }`. Functions those hooks return run afterwards, like Vite's post hooks; none exist today.
 - Middleware order on the `connect` app:
   1. Host allow-list.
-  2. `GET|HEAD /api/health`.
-  3. Plugin middlewares. googleDriveApi's private-file guard, archive admission and handler come first because it is first in the registry.
-  4. `sirv(dist, { single: true, etag: true, dev: false, ignores: ["^/api(/|$)", "^/_ipx(/|$)"] })`.
-  5. 404: `{"error":{"code":"not_found","message":"Not found"}}` JSON under `/api/`, `Not found` as text elsewhere.
-  6. Error handler: 500 JSON, logged through `log`.
+  2. Shutdown gate: it counts the requests in flight (released on the response's `finish` or `close`, once). After `close()` has begun it answers every request with `503` and `Connection: close`: `GET|HEAD /api/health` gets `{"ok":false,"shuttingDown":true,"version":"…","pid":N}`, every other route `{"error":{"code":"server_shutting_down","message":"…","retryable":true}}`. The desktop app reads the health answer to wait for a draining server instead of adopting it (Feature 03).
+  3. `GET|HEAD /api/health`.
+  4. Plugin middlewares. googleDriveApi's private-file guard, archive admission and handler come first because it is first in the registry.
+  5. `sirv(dist, { single: true, etag: true, dev: false, ignores: ["^/api(/|$)", "^/_ipx(/|$)"] })`.
+  6. 404: `{"error":{"code":"not_found","message":"Not found"}}` JSON under `/api/`, `Not found` as text elsewhere.
+  7. Error handler: 500 JSON, logged through `log`.
 - `close()` is idempotent and returns the same promise every time.
 
 ### Health
@@ -140,6 +143,8 @@ Options: `port`, `host`, `root`, `dataDir`, `cacheDir`, `dist`, `allowedHosts` (
 ```json
 { "ok": true, "version": "1.0.0", "dataDir": "<absolute>", "cacheDir": "<absolute>", "managed": false, "pid": 1234, "uptime": 12 }
 ```
+
+While `close()` drains (see the shutdown order above), the answer is `503` with `Connection: close` and `{ "ok": false, "shuttingDown": true, "version": "1.0.0", "pid": 1234 }`, until the port closes.
 
 `uptime` is whole seconds since `startServer` began. `version` comes from the first of these that exists:
 

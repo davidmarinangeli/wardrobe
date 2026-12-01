@@ -174,7 +174,8 @@ pub struct AppInfo {
     pub config_dir: PathBuf,
     pub log_dir: PathBuf,
     pub server_log: PathBuf,
-    /// True when a provider key exists (stored secret or inherited environment).
+    /// True when the secret store holds a key for the configured provider
+    /// (`openai` when none is set). The environment never counts.
     pub has_provider_key: bool,
     /// True when secrets live in the OS keychain; false for the session-only
     /// store (`WARDROBE_DESKTOP_SECRETS=memory`).

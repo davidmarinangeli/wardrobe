@@ -11,6 +11,18 @@ import {
   DESKTOP_DIR, ESBUILD_EXTERNALS, NATIVE_PACKAGES, REPO_ROOT, TARGETS, hostTarget, nativeDependencyVersions, nodeArchive,
   nodeBinaryPath, parseShasums, pruneNativeModules, readAppVersion, readNodeVersion, serverPackageJson, targetFromArgv, targetInfo,
 } from "../scripts/common.mjs";
+import { isStrippedEnvKey, sidecarEnv } from "../scripts/smoke-sidecar.mjs";
+
+test("the smoke test strips inherited configuration like the shell", () => {
+  for (const key of ["OPENAI_API_KEY", "openai_api_base_url", "GEMINI_API_KEY", "AI_PROVIDER", "GOOGLE_DRIVE_FOLDER_ID", "WARDROBE_MODEL_REFERENCE", "NODE_OPTIONS", "NODE_ENV", "NODE_PATH"]) {
+    assert.ok(isStrippedEnvKey(key), key);
+  }
+  for (const key of ["PATH", "Path", "HOME", "OPENAI", "NODE", "ÄPFEL"]) assert.ok(!isStrippedEnvKey(key), key);
+  assert.deepEqual(
+    sidecarEnv({ WARDROBE_MANAGED_CONFIG: "1" }, { PATH: "/bin", OPENAI_API_KEY: "sk", AI_PROVIDER: "gemini", WARDROBE_MANAGED_CONFIG: "0" }),
+    { PATH: "/bin", WARDROBE_MANAGED_CONFIG: "1" },
+  );
+});
 
 test("targets map to npm and nodejs.org names", () => {
   assert.deepEqual(Object.keys(TARGETS).sort(), ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]);

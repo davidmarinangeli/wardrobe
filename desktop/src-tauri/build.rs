@@ -107,8 +107,40 @@ fn ensure_sidecar_inputs() {
     }
 }
 
+/// tauri-build embeds the Windows application manifest (Common Controls v6)
+/// in the app binary only. Test binaries that start Tauri's mock runtime
+/// (`tests/desktop_log.rs`) import comctl32 v6 entry points too and would
+/// exit with STATUS_ENTRYPOINT_NOT_FOUND without it.
+fn embed_test_manifest() {
+    let target = std::env::var("TARGET").expect("TARGET");
+    if !target.contains("windows-msvc") {
+        return;
+    }
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let manifest = Path::new(&out_dir).join("test-app-manifest.xml");
+    fs::write(
+        &manifest,
+        r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#,
+    )
+    .expect("write the test manifest");
+    println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}",
+        manifest.display()
+    );
+}
+
 fn main() {
     ensure_sidecar_inputs();
+    embed_test_manifest();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

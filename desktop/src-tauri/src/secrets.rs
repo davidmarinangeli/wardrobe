@@ -35,6 +35,27 @@ pub fn is_secret_name(name: &str) -> bool {
     SECRET_NAMES.contains(&name)
 }
 
+/// The provider the server uses when none is configured (its default, and the
+/// panel's).
+pub const DEFAULT_PROVIDER: &str = "openai";
+
+/// True when `present` (from [`present`]) holds a key for `provider`, the
+/// configured provider or `None` for the default. Gemini counts with either
+/// its TEST or its PROD key, like `configuredProviders` on the server. Only
+/// stored keys count: the sidecar never sees keys from the environment.
+pub fn has_provider_key(present: &[(String, String)], provider: Option<&str>) -> bool {
+    let names: &[&str] = match provider.unwrap_or(DEFAULT_PROVIDER) {
+        "openai" => &["OPENAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY_TEST", "GEMINI_API_KEY_PROD"],
+        "minimax" => &["MINIMAX_API_KEY"],
+        _ => &[],
+    };
+    present
+        .iter()
+        .any(|(name, value)| names.contains(&name.as_str()) && !value.trim().is_empty())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecretStatus {
     pub present: bool,
@@ -371,6 +392,39 @@ mod tests {
             status(&store)["GEMINI_API_KEY_PROD"].hint.as_deref(),
             Some("…5678")
         );
+    }
+
+    #[test]
+    fn provider_key_is_the_configured_providers_stored_key() {
+        let entry = |name: &str| (name.to_string(), "value-1234".to_string());
+        assert!(!has_provider_key(&[], None));
+        assert!(!has_provider_key(&[], Some("gemini")));
+        let test_key = [entry("GEMINI_API_KEY_TEST")];
+        // No provider configured means openai, the server's default.
+        assert!(!has_provider_key(&test_key, None));
+        assert!(has_provider_key(&test_key, Some("gemini")));
+        assert!(has_provider_key(
+            &[entry("GEMINI_API_KEY_PROD")],
+            Some("gemini")
+        ));
+        assert!(has_provider_key(&[entry("OPENAI_API_KEY")], None));
+        assert!(has_provider_key(&[entry("OPENAI_API_KEY")], Some("openai")));
+        assert!(!has_provider_key(
+            &[entry("OPENAI_API_KEY")],
+            Some("openrouter")
+        ));
+        assert!(has_provider_key(
+            &[entry("MINIMAX_API_KEY")],
+            Some("minimax")
+        ));
+        assert!(!has_provider_key(
+            &[entry("GOOGLE_DRIVE_CLIENT_SECRET")],
+            None
+        ));
+        assert!(!has_provider_key(
+            &[("OPENAI_API_KEY".into(), "  ".into())],
+            None
+        ));
     }
 
     #[test]

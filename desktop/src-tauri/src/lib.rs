@@ -39,6 +39,62 @@ pub const HIDDEN_ARG: &str = "--hidden";
 pub const SIDECAR_ENV: &str = "WARDROBE_DESKTOP_SIDECAR";
 /// Debug builds only: the Node binary for the dev sidecar (default `node` from PATH).
 pub const DEV_NODE_ENV: &str = "WARDROBE_DESKTOP_NODE";
+/// `<log dir>/desktop.log`, the shell's own log (tauri-plugin-log adds `.log`).
+pub const DESKTOP_LOG_NAME: &str = "desktop";
+/// `desktop.log` is replaced (no previous file is kept) past this size.
+pub const DESKTOP_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The pieces of tauri-plugin-log: the plugin to register, then the level
+/// and logger for [`tauri_plugin_log::attach_logger`].
+pub type LogParts<R> = (
+    tauri::plugin::TauriPlugin<R>,
+    log::LevelFilter,
+    Box<dyn log::Log>,
+);
+
+/// tauri-plugin-log writing to stdout and `<log_dir>/desktop.log`.
+///
+/// Opening `desktop.log` rotates it when it is over the limit, and the plugin
+/// fails if it cannot (for example another program holds an oversized file
+/// open without delete sharing on Windows). Instead of failing the app's
+/// setup, the logger then falls back to stdout only and the returned warning
+/// says why. A rotation that fails later, while the app runs, is not
+/// recoverable here: the plugin keeps the unwritten lines in memory until the
+/// file can be rotated (a known limit; the shell logs very little).
+pub fn desktop_log<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    log_dir: &Path,
+) -> (Option<LogParts<R>>, Option<String>) {
+    let builder = |with_file: bool| {
+        let mut targets = vec![tauri_plugin_log::Target::new(
+            tauri_plugin_log::TargetKind::Stdout,
+        )];
+        if with_file {
+            targets.push(tauri_plugin_log::Target::new(
+                tauri_plugin_log::TargetKind::Folder {
+                    path: log_dir.to_path_buf(),
+                    file_name: Some(DESKTOP_LOG_NAME.into()),
+                },
+            ));
+        }
+        tauri_plugin_log::Builder::new()
+            .targets(targets)
+            .level(log::LevelFilter::Info)
+            .max_file_size(u128::from(DESKTOP_LOG_MAX_BYTES))
+    };
+    match builder(true).split(app) {
+        Ok(parts) => (Some(parts), None),
+        Err(error) => {
+            let warning = format!(
+                "cannot open or rotate {}: {error}. Is another program holding it open? \
+                 The shell's own log goes to stdout only until the next launch",
+                log_dir.join(format!("{DESKTOP_LOG_NAME}.log")).display()
+            );
+            // Stdout only cannot fail (split errs only after skip_logger).
+            (builder(false).split(app).ok(), Some(warning))
+        }
+    }
+}
 
 pub struct AppState {
     pub sidecar: SidecarManager,
@@ -70,18 +126,15 @@ impl AppState {
         *self.config.lock().unwrap_or_else(|p| p.into_inner()) = config;
     }
 
-    /// A key for some AI provider exists: in the secret store, or inherited
-    /// from the environment the app was started with.
+    /// The secret store holds a key for the configured provider (`openai` when
+    /// none is set). Keys in the environment the app was started with do not
+    /// count: they never reach the server (see `sidecar::is_stripped_env_key`).
     pub fn has_provider_key(&self) -> bool {
-        let stored = secrets::present(self.secrets.as_ref())
-            .iter()
-            .any(|(name, _)| secrets::PROVIDER_KEY_NAMES.contains(&name.as_str()));
-        stored
-            || secrets::PROVIDER_KEY_NAMES.iter().any(|name| {
-                std::env::var(name)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false)
-            })
+        let config = self.config();
+        secrets::has_provider_key(
+            &secrets::present(self.secrets.as_ref()),
+            config.provider.as_deref(),
+        )
     }
 
     pub fn launch_spec(&self) -> LaunchSpec {
@@ -673,18 +726,9 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             windows::focus_existing(app)
         }))
-        .plugin(
-            tauri_plugin_log::Builder::new()
-                .targets([
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
-                        file_name: Some("desktop".into()),
-                    }),
-                ])
-                .level(log::LevelFilter::Info)
-                .max_file_size(5 * 1024 * 1024)
-                .build(),
-        )
+        // tauri-plugin-log is registered at the start of `setup` (see
+        // `desktop_log`), so a desktop.log that cannot be rotated never
+        // fails the app.
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
@@ -721,6 +765,19 @@ pub fn run() {
                 config: dunce_canonicalize_create(paths.app_config_dir()?),
                 log: dunce_canonicalize_create(paths.app_log_dir()?),
             };
+            // The logger first: everything below may log.
+            let (log_parts, log_warning) = desktop_log(&handle, &dirs.log);
+            if let Some((plugin, level, logger)) = log_parts {
+                if let Err(error) = tauri_plugin_log::attach_logger(level, logger) {
+                    eprintln!("cannot install the logger: {error}");
+                }
+                if let Err(error) = handle.plugin(plugin) {
+                    log::warn!("cannot register the log plugin: {error}");
+                }
+            }
+            if let Some(warning) = &log_warning {
+                log::warn!("{warning}");
+            }
             let store = app.store(dirs.store_file())?;
             let entries = store.entries();
             let (config, warnings) =
@@ -764,6 +821,10 @@ pub fn run() {
                 Some(dirs.server_log()),
                 sidecar::LOG_ROTATE_BYTES,
             );
+            if let Some(warning) = &log_warning {
+                // Also in the control panel's log, where it gets noticed.
+                logs.app(warning);
+            }
             let manager = SidecarManager::new(
                 command_factory(&handle, &layout),
                 app.package_info().version.to_string(),

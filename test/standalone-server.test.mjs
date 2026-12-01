@@ -46,9 +46,9 @@ async function start(t, root, options = {}) {
   return server;
 }
 
-function request(server, pathname, { method = "GET", headers = {}, body } = {}) {
+function request(server, pathname, { method = "GET", headers = {}, body, agent } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port: server.port, path: pathname, method, headers: { host: `localhost:${server.port}`, ...headers } }, (res) => {
+    const req = http.request({ host: "127.0.0.1", port: server.port, path: pathname, method, agent, headers: { host: `localhost:${server.port}`, ...headers } }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => {
@@ -258,6 +258,90 @@ test("shutdown drains archive writer leases that are still running", async (t) =
   await drainArchiveWriters();
 });
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until(condition, what, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await delay(10);
+  }
+}
+
+test("while it closes, the server answers 503 and keeps the port until the archive writers drain", async (t) => {
+  const root = await makeRoot(t);
+  const server = await start(t, root);
+  // Keep-alive sockets (the default agent since Node 19) would hide whether
+  // the port itself still accepts connections.
+  const agent = false;
+  let releaseWriter;
+  const writer = withArchiveWriteLease(path.join(root, "data"), () => new Promise((resolve) => { releaseWriter = resolve; }));
+  await until(() => releaseWriter, "the writer lease");
+
+  let closed = false;
+  const closing = server.close().then(() => { closed = true; });
+
+  const health = await request(server, "/api/health", { agent });
+  assert.equal(health.status, 503);
+  assert.equal(health.headers.connection, "close");
+  assert.equal(health.headers["cache-control"], "no-store");
+  assert.deepEqual(health.json, { ok: false, shuttingDown: true, version: packageVersion, pid: process.pid });
+  assert.equal((await request(server, "/api/health", { method: "HEAD", agent })).status, 503);
+
+  const library = await request(server, "/api/import/wardrobe", { agent });
+  assert.equal(library.status, 503);
+  assert.equal(library.headers.connection, "close");
+  assert.equal(library.json.error.code, "server_shutting_down");
+  assert.equal(library.json.error.retryable, true);
+  assert.equal((await request(server, "/", { agent })).status, 503);
+
+  await delay(200);
+  assert.equal(closed, false, "close() waits for the writer lease");
+  assert.equal(server.httpServer.listening, true, "the port stays bound while a writer runs");
+  assert.equal((await request(server, "/api/health", { agent })).status, 503);
+
+  releaseWriter();
+  await writer;
+  await closing;
+  assert.equal(server.httpServer.listening, false);
+  await assert.rejects(request(server, "/api/health", { agent }), { code: "ECONNREFUSED" });
+});
+
+test("close() lets requests already in flight finish before it drains", async (t) => {
+  const root = await makeRoot(t);
+  let entered = false;
+  let releaseRequest;
+  const slowRoute = {
+    name: "slow-route",
+    configurePreviewServer(server) {
+      server.middlewares.use("/api/slow", (req, res) => {
+        entered = true;
+        new Promise((resolve) => { releaseRequest = resolve; }).then(() => {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ done: true }));
+        });
+      });
+    },
+  };
+  const server = await start(t, root, { plugins: [slowRoute] });
+  const slow = request(server, "/api/slow", { agent: false });
+  await until(() => entered, "the slow request");
+
+  let closed = false;
+  const closing = server.close().then(() => { closed = true; });
+  assert.equal((await request(server, "/api/health", { agent: false })).status, 503);
+  await delay(100);
+  assert.equal(closed, false, "close() waits for the request in flight");
+  assert.equal(server.httpServer.listening, true);
+
+  releaseRequest();
+  const answer = await slow;
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json, { done: true });
+  await closing;
+  assert.equal(server.httpServer.listening, false);
+});
+
 function spawnServer(root, extraArgs = []) {
   const child = spawn(process.execPath, [serverScript, "--port", "0", "--root", root, ...extraArgs], {
     cwd: root,
@@ -306,6 +390,23 @@ async function expectGracefulExit(t, trigger) {
 
 test("closing stdin shuts the CLI down with exit code 0", async (t) => {
   await expectGracefulExit(t, (child) => child.stdin.end());
+});
+
+test("a vanished parent (stdout and stderr gone, then stdin closed) still exits with code 0", async (t) => {
+  // What happens when the desktop app is killed: every pipe loses its reader
+  // and stdin ends. The shutdown messages then hit a broken pipe, which must
+  // not turn into an uncaught EPIPE (exit 1) halfway through the drain.
+  const root = await makeRoot(t);
+  const server = spawnServer(root);
+  t.after(() => { if (server.child.exitCode === null) server.child.kill("SIGKILL"); });
+  const port = await server.ready;
+  assert.ok(port > 0);
+  server.child.stdout.destroy();
+  server.child.stderr.destroy();
+  server.child.stdin.end();
+  const result = await Promise.race([server.exited, new Promise((resolve) => setTimeout(() => resolve("timeout"), 10_000))]);
+  assert.notEqual(result, "timeout", "the server must exit within 10 s");
+  assert.equal(result.code, 0, "a broken stdio pipe must not fail the shutdown");
 });
 
 test("SIGTERM shuts the CLI down with exit code 0", { skip: process.platform === "win32" ? "Windows has no catchable SIGTERM; the stdin test covers it" : false }, async (t) => {

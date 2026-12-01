@@ -26,20 +26,61 @@ use crate::config::DesktopConfig;
 pub const READY_LINE: &str = "READY";
 pub const LOG_CAPACITY: usize = 500;
 pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+/// While `server.log` cannot be rotated, how often to try again.
+pub const LOG_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Lines attached to a `Failed` state.
 pub const FAILED_TAIL_LINES: usize = 40;
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
 
-/// Inherited variables removed before the shell adds its own: the server's
-/// locations and allowed hosts come from flags only, and `NODE_OPTIONS` could
-/// inject code or flags into the sidecar.
-pub const STRIPPED_ENV_KEYS: [&str; 5] = [
-    "NODE_OPTIONS",
-    "WARDROBE_DATA_DIR",
-    "WARDROBE_CACHE_DIR",
-    "WARDROBE_ALLOWED_HOSTS",
-    "WARDROBE_MANAGED_CONFIG",
+/// Inherited variable prefixes the sidecar never sees: everything the server
+/// reads as configuration (provider settings, keys, base URLs, Drive values,
+/// its own `WARDROBE_*` locations and references). In the desktop app the
+/// server is configured only by the control panel and the keychain, so a
+/// value from the user's environment (on Windows, also `HKCU\Environment`,
+/// which Explorer hands to every app) can neither stand in for a key the panel
+/// shows as "Not set" nor redirect a stored key to another host
+/// (`OPENAI_API_BASE_URL`). Overrides from the panel are applied after this
+/// filter, so every non-secret value can still be set there.
+pub const STRIPPED_ENV_PREFIXES: [&str; 6] = [
+    "OPENAI_",
+    "OPENROUTER_",
+    "GEMINI_",
+    "MINIMAX_",
+    "GOOGLE_DRIVE_",
+    "WARDROBE_",
 ];
+
+/// Inherited variables stripped by exact name, besides `SHELL_OWNED_KEYS`,
+/// the secret names and `DRIVE_ENV_KEYS` (mostly also covered by the
+/// prefixes; listed for the names that are not). `NODE_ENV=development` would
+/// expose error details in API responses; `NODE_PATH` changes module lookup.
+pub const STRIPPED_ENV_NAMES: [&str; 3] = ["GEMINI_API_KEY", "NODE_ENV", "NODE_PATH"];
+
+fn starts_with_key(key: &str, prefix: &str) -> bool {
+    if cfg!(windows) {
+        // Byte comparison: slicing `key` as a `&str` could panic on a non-ASCII name.
+        key.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    } else {
+        key.starts_with(prefix)
+    }
+}
+
+/// True when an inherited variable must not reach the sidecar (see
+/// `STRIPPED_ENV_PREFIXES`). Names compare case-insensitively on Windows.
+pub fn is_stripped_env_key(key: &str) -> bool {
+    use crate::config::{DRIVE_ENV_KEYS, SHELL_OWNED_KEYS};
+    SHELL_OWNED_KEYS
+        .iter()
+        .chain(crate::secrets::SECRET_NAMES.iter())
+        .chain(DRIVE_ENV_KEYS.iter())
+        .chain(STRIPPED_ENV_NAMES.iter())
+        .any(|name| same_key(name, key))
+        || STRIPPED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| starts_with_key(key, prefix))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -49,6 +90,11 @@ pub struct Timing {
     pub poll: Duration,
     /// Health polling interval for an adopted server.
     pub adopted_poll: Duration,
+    /// How long `start()` waits for a server that answers its health check
+    /// with "shutting down" (the previous app instance's server, still
+    /// draining after the app was killed) to release the port. A bit longer
+    /// than the server's own 10 s shutdown timeout.
+    pub previous_shutdown_wait: Duration,
 }
 
 impl Default for Timing {
@@ -58,6 +104,7 @@ impl Default for Timing {
             stop_timeout: Duration::from_secs(10),
             poll: Duration::from_millis(250),
             adopted_poll: Duration::from_secs(2),
+            previous_shutdown_wait: Duration::from_secs(12),
         }
     }
 }
@@ -274,8 +321,8 @@ fn put(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
     env.insert(key.to_string(), value.to_string());
 }
 
-/// The sidecar environment: the inherited environment without
-/// `STRIPPED_ENV_KEYS`, then `WARDROBE_MANAGED_CONFIG=1`, the non-secret
+/// The sidecar environment: the inherited environment without the variables
+/// `is_stripped_env_key` rejects, then `WARDROBE_MANAGED_CONFIG=1`, the non-secret
 /// overrides in order, the Google Drive values from the panel (when any Drive
 /// value is configured), `AI_PROVIDER` when configured, and every present
 /// secret.
@@ -286,11 +333,7 @@ pub fn build_env(
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (key, value) in inherited {
-        if key.is_empty()
-            || STRIPPED_ENV_KEYS
-                .iter()
-                .any(|stripped| same_key(stripped, &key))
-        {
+        if key.is_empty() || is_stripped_env_key(&key) {
             continue;
         }
         put(&mut env, &key, &value);
@@ -614,8 +657,8 @@ pub fn port_status(port: u16) -> PortStatus {
     }
 }
 
-/// `GET http://127.0.0.1:<port>/api/health`, `None` on any failure.
-pub fn probe_health(port: u16, timeout: Duration) -> Option<Health> {
+/// The raw answer to `GET http://127.0.0.1:<port>/api/health`.
+fn fetch_health(port: u16, timeout: Duration) -> Option<Vec<u8>> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
@@ -625,19 +668,77 @@ pub fn probe_health(port: u16, timeout: Duration) -> Option<Health> {
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
     stream.take(1024 * 1024).read_to_end(&mut response).ok()?;
-    parse_health_response(&response)
+    Some(response)
 }
 
-pub fn parse_health_response(response: &[u8]) -> Option<Health> {
+/// `GET http://127.0.0.1:<port>/api/health`, `None` on any failure.
+pub fn probe_health(port: u16, timeout: Duration) -> Option<Health> {
+    parse_health_response(&fetch_health(port, timeout)?)
+}
+
+/// The status code and body of a raw HTTP response.
+fn split_response(response: &[u8]) -> Option<(&str, &str)> {
     let text = std::str::from_utf8(response).ok()?;
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status = head.lines().next()?;
     let mut parts = status.split_whitespace();
-    if !parts.next()?.starts_with("HTTP/") || parts.next()? != "200" {
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    Some((parts.next()?, body))
+}
+
+pub fn parse_health_response(response: &[u8]) -> Option<Health> {
+    let (status, body) = split_response(response)?;
+    if status != "200" {
         return None;
     }
     let health: Health = serde_json::from_str(body.trim()).ok()?;
     health.ok.then_some(health)
+}
+
+/// What answers on a port in use, for `start()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerProbe {
+    /// A ready Wardrobe server.
+    Ready(Health),
+    /// A Wardrobe server draining before it releases the port: `503` with
+    /// `{ ok: false, shuttingDown: true, version, pid }`.
+    ShuttingDown { pid: Option<u32>, version: String },
+    /// No answer, or not one from Wardrobe.
+    None,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ShuttingDownBody {
+    shutting_down: bool,
+    version: String,
+    pid: Option<u32>,
+}
+
+/// Like `probe_health`, but also recognizes a server that is shutting down.
+pub fn probe_server(port: u16, timeout: Duration) -> ServerProbe {
+    match fetch_health(port, timeout) {
+        Some(response) => parse_server_response(&response),
+        None => ServerProbe::None,
+    }
+}
+
+pub fn parse_server_response(response: &[u8]) -> ServerProbe {
+    if let Some(health) = parse_health_response(response) {
+        return ServerProbe::Ready(health);
+    }
+    let Some(("503", body)) = split_response(response) else {
+        return ServerProbe::None;
+    };
+    match serde_json::from_str::<ShuttingDownBody>(body.trim()) {
+        Ok(body) if body.shutting_down => ServerProbe::ShuttingDown {
+            pid: body.pid,
+            version: body.version,
+        },
+        _ => ServerProbe::None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -664,47 +765,171 @@ struct RotatingFile {
     max_bytes: u64,
     file: Option<File>,
     size: u64,
+    /// When the last rotation (or opening the file) failed. While set, the
+    /// next attempt waits [`LOG_RETRY_INTERVAL`]; a successful rotation clears it.
+    rotation_blocked_since: Option<Instant>,
+    /// One warning per episode: set by the first failure, cleared by the
+    /// next successful rotation (or a reopened file under the limit).
+    warned: bool,
 }
 
 impl RotatingFile {
-    fn write_line(&mut self, line: &str) {
-        let bytes = line.len() as u64 + 1;
-        if self.file.is_some() && self.size > 0 && self.size + bytes > self.max_bytes {
-            self.file = None; // close before renaming (Windows)
-            let rotated = rotated_path(&self.path);
-            let _ = fs::remove_file(&rotated);
-            let _ = fs::rename(&self.path, &rotated);
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            path,
+            max_bytes,
+            file: None,
+            size: 0,
+            rotation_blocked_since: None,
+            warned: false,
         }
+    }
+
+    /// Appends `line`; returns a warning for the in-memory log when the file
+    /// cannot be rotated or opened (once per episode).
+    ///
+    /// Never recurses or loops: open, rotate at most once, then write or drop.
+    /// While rotation is blocked the file keeps growing up to `2 × max_bytes`
+    /// and later lines stay in memory only.
+    fn write_line(&mut self, line: &str) -> Option<String> {
+        let bytes = line.len() as u64 + 1;
+        let mut warning = None;
         if self.file.is_none() {
-            if let Some(parent) = self.path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if !self.retry_due() {
+                return None;
             }
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
-                Ok(file) => {
-                    self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
-                    self.file = Some(file);
-                }
-                Err(_) => return,
+            if let Err(error) = self.open() {
+                return self.blocked(format!(
+                    "cannot open {}: {error}. Server output is kept in memory only; retrying every {} s",
+                    self.path.display(),
+                    LOG_RETRY_INTERVAL.as_secs()
+                ));
             }
-            if self.size > 0 && self.size + bytes > self.max_bytes {
-                // An old file already over the limit: rotate it first.
-                self.file = None;
-                let rotated = rotated_path(&self.path);
-                let _ = fs::remove_file(&rotated);
-                let _ = fs::rename(&self.path, &rotated);
-                return self.write_line(line);
+            if !self.over_limit(bytes) {
+                // A file that opens and has room is healthy again.
+                self.rotation_blocked_since = None;
+                self.warned = false;
             }
+        }
+        if self.over_limit(bytes) && self.retry_due() {
+            self.refresh_size();
+            if self.over_limit(bytes) {
+                warning = self.rotate_or_fallback();
+            }
+        }
+        if self.size + bytes > self.max_bytes.saturating_mul(2) {
+            return warning; // rotation is blocked and the file is at its cap
         }
         if let Some(file) = self.file.as_mut() {
             if writeln!(file, "{line}").is_ok() {
                 self.size += bytes;
             }
         }
+        warning
     }
+
+    fn over_limit(&self, bytes: u64) -> bool {
+        self.size > 0 && self.size + bytes > self.max_bytes
+    }
+
+    fn retry_due(&self) -> bool {
+        self.rotation_blocked_since
+            .is_none_or(|since| since.elapsed() >= LOG_RETRY_INTERVAL)
+    }
+
+    fn open(&mut self) -> io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.size = file.metadata()?.len();
+        self.file = Some(file);
+        Ok(())
+    }
+
+    fn refresh_size(&mut self) {
+        if let Some(Ok(metadata)) = self.file.as_ref().map(File::metadata) {
+            self.size = metadata.len();
+        }
+    }
+
+    /// Closes the file, removes `.1` and renames the file to `.1`.
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file = None; // close before renaming (Windows)
+        let rotated = rotated_path(&self.path);
+        match fs::remove_file(&rotated) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        fs::rename(&self.path, &rotated)
+    }
+
+    /// For a file another program holds open without delete sharing: copy it
+    /// to `.1` through `.1.tmp`, then empty it in place.
+    fn copy_and_truncate(&self) -> io::Result<()> {
+        // `write` without `append`: on Windows an append handle lacks
+        // FILE_WRITE_DATA, which `set_len` needs.
+        let writer = OpenOptions::new().write(true).open(&self.path)?;
+        let rotated = rotated_path(&self.path);
+        let tmp = rotated_tmp_path(&self.path);
+        let copied = (|| {
+            let mut reader = File::open(&self.path)?;
+            let mut out = File::create(&tmp)?;
+            io::copy(&mut reader, &mut out)?;
+            drop(out);
+            fs::rename(&tmp, &rotated)
+        })();
+        if let Err(error) = copied {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        writer.set_len(0)
+    }
+
+    /// One rotation attempt; the file is reopened (appending) afterwards.
+    fn rotate_or_fallback(&mut self) -> Option<String> {
+        let rotated = match self.rotate() {
+            Ok(()) => Ok(()),
+            Err(rename) => self
+                .copy_and_truncate()
+                .map_err(|copy| format!("rename: {rename}; copy and truncate: {copy}")),
+        };
+        let reopened = self.open().map_err(|error| format!("reopen: {error}"));
+        match rotated.and(reopened) {
+            Ok(()) => {
+                self.rotation_blocked_since = None;
+                self.warned = false;
+                None
+            }
+            Err(reason) => self.blocked(format!(
+                "cannot rotate {} ({reason}). Is another program holding it open? \
+                 The file may grow to {} MB, then server output is kept in memory only; \
+                 retrying every {} s",
+                self.path.display(),
+                self.max_bytes.saturating_mul(2) / (1024 * 1024),
+                LOG_RETRY_INTERVAL.as_secs()
+            )),
+        }
+    }
+
+    fn blocked(&mut self, message: String) -> Option<String> {
+        self.rotation_blocked_since = Some(Instant::now());
+        if self.warned {
+            return None;
+        }
+        self.warned = true;
+        Some(message)
+    }
+}
+
+/// `server.log` → `server.log.1.tmp`, the copy-and-truncate staging file.
+fn rotated_tmp_path(path: &Path) -> PathBuf {
+    let mut name = rotated_path(path).into_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
 }
 
 /// `server.log` → `server.log.1`.
@@ -718,7 +943,11 @@ pub fn rotated_path(path: &Path) -> PathBuf {
 }
 
 /// The last `capacity` lines in memory, everything appended to a file that
-/// rotates once at `max_bytes` (one previous file is kept).
+/// rotates once at `max_bytes` (one previous file is kept). When the file
+/// cannot be renamed (another program holds it open), it is copied to `.1`
+/// and emptied in place; if that fails too, rotation is suspended: the file
+/// grows to `2 × max_bytes` at most, a single warning goes to the memory log
+/// and to `log`, and rotation is retried every [`LOG_RETRY_INTERVAL`].
 pub struct LogBuffer {
     capacity: usize,
     lines: Mutex<VecDeque<LogLine>>,
@@ -730,12 +959,7 @@ impl LogBuffer {
         Self {
             capacity,
             lines: Mutex::new(VecDeque::with_capacity(capacity)),
-            file: Mutex::new(file.map(|path| RotatingFile {
-                path,
-                max_bytes,
-                file: None,
-                size: 0,
-            })),
+            file: Mutex::new(file.map(|path| RotatingFile::new(path, max_bytes))),
         }
     }
 
@@ -745,11 +969,26 @@ impl LogBuffer {
             stream: stream.to_string(),
             text: text.to_string(),
         };
-        if let Some(file) = lock(&self.file).as_mut() {
-            file.write_line(&line.display());
-        }
+        // The file lock is released at the end of this statement, so the
+        // warning reaches `lines` (and `log`) without holding it.
+        let warning = lock(&self.file)
+            .as_mut()
+            .and_then(|file| file.write_line(&line.display()));
         let mut lines = lock(&self.lines);
-        while lines.len() >= self.capacity {
+        if let Some(text) = warning {
+            log::warn!("{text}");
+            let warning = LogLine {
+                time: line.time.clone(),
+                stream: "app".to_string(),
+                text,
+            };
+            self.push_capped(&mut lines, warning);
+        }
+        self.push_capped(&mut lines, line);
+    }
+
+    fn push_capped(&self, lines: &mut VecDeque<LogLine>, line: LogLine) {
+        while lines.len() >= self.capacity.max(1) {
             lines.pop_front();
         }
         lines.push_back(line);
@@ -933,39 +1172,65 @@ impl SidecarManager {
             .logs
             .app(&format!("starting the server on {LOOPBACK_HOST}:{port}"));
 
-        match port_status(port) {
-            PortStatus::Free => {}
-            PortStatus::Unavailable(error) => {
+        // A server that answers "shutting down" is still draining before it
+        // releases the port: typically the previous app instance's server,
+        // after the app was killed and relaunched right away. Whatever its
+        // version, wait for it (still `Starting`), then look at the port
+        // again: free means spawn, a ready server means the usual adoption
+        // rules. `stop()` bumps the generation before it takes the `op` lock
+        // this method holds, so it interrupts the wait.
+        let mut previous: Option<(Option<u32>, Instant)> = None;
+        loop {
+            if self.current_generation() != generation {
+                return self.state();
+            }
+            match port_status(port) {
+                PortStatus::Free => break,
+                PortStatus::Unavailable(error) => {
+                    return self.fail(
+                        port,
+                        format!(
+                            "Port {port} cannot be used ({error}). Choose another port in Settings."
+                        ),
+                    );
+                }
+                PortStatus::InUse => {}
+            }
+            let probe = probe_server(port, Duration::from_secs(2));
+            if self.current_generation() != generation {
+                return self.state();
+            }
+            let pid = match probe {
+                ServerProbe::Ready(health) => return self.found_server(port, generation, health),
+                ServerProbe::ShuttingDown { pid, .. } => pid,
+                // No answer right after "shutting down": the previous server
+                // is closing its last connections, keep waiting for the port.
+                ServerProbe::None => match previous {
+                    Some((pid, _)) => pid,
+                    None => return self.fail(port, format!("Port {port} is in use by another program. Stop it or choose another port in Settings.")),
+                },
+            };
+            let (pid, deadline) = *previous.get_or_insert_with(|| {
+                self.inner.logs.app(&format!(
+                    "waiting for the previous server (pid {}) to finish shutting down",
+                    describe_pid(pid)
+                ));
+                (pid, Instant::now() + timing.previous_shutdown_wait)
+            });
+            if Instant::now() >= deadline {
                 return self.fail(
                     port,
                     format!(
-                        "Port {port} cannot be used ({error}). Choose another port in Settings."
+                        "The previous Wardrobe server (pid {}) did not stop within {} s. End that process or choose another port in Settings.",
+                        describe_pid(pid),
+                        timing.previous_shutdown_wait.as_secs()
                     ),
                 );
             }
-            PortStatus::InUse => {
-                return match probe_health(port, Duration::from_secs(2)) {
-                    Some(health) if health.version == self.inner.expected_version => {
-                        self.inner.logs.app(&format!(
-                            "port {port} already serves Wardrobe {} (pid {}); using that server",
-                            health.version,
-                            health.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
-                        ));
-                        let state = running_state(port, None, &health, true);
-                        self.set_state(state.clone());
-                        self.watch_adopted(generation, port);
-                        state
-                    }
-                    Some(health) => self.fail(
-                        port,
-                        format!(
-                            "Port {port} is in use by another Wardrobe server (version {}, this app is {}). Stop it or choose another port in Settings.",
-                            health.version, self.inner.expected_version
-                        ),
-                    ),
-                    None => self.fail(port, format!("Port {port} is in use by another program. Stop it or choose another port in Settings.")),
-                };
-            }
+            thread::sleep(timing.poll);
+        }
+        if self.current_generation() != generation {
+            return self.state();
         }
 
         let mut command = (self.inner.factory)();
@@ -1061,6 +1326,40 @@ impl SidecarManager {
         self.set_state(state.clone());
         self.watch_child(generation, port);
         state
+    }
+
+    /// A ready Wardrobe server already listens on the port: adopt it or explain
+    /// why not.
+    fn found_server(&self, port: u16, generation: u64, health: Health) -> ServerState {
+        match health {
+            // Only a server started by a desktop app (managed) is adopted:
+            // `npm run start` on the same port reads the clone's `.env`, whose
+            // keys the panel would not show.
+            health if health.version == self.inner.expected_version && health.managed => {
+                self.inner.logs.app(&format!(
+                    "port {port} already serves Wardrobe {} (pid {}); using that server",
+                    health.version,
+                    describe_pid(health.pid)
+                ));
+                let state = running_state(port, None, &health, true);
+                self.set_state(state.clone());
+                self.watch_adopted(generation, port);
+                state
+            }
+            health if health.version == self.inner.expected_version => self.fail(
+                port,
+                format!(
+                    "Port {port} is used by a Wardrobe server that is not the desktop app (e.g. `npm run start`). Stop it or choose another port in Settings."
+                ),
+            ),
+            health => self.fail(
+                port,
+                format!(
+                    "Port {port} is in use by another Wardrobe server (version {}, this app is {}). Stop it or choose another port in Settings.",
+                    health.version, self.inner.expected_version
+                ),
+            ),
+        }
     }
 
     /// Stops the owned server: closes its stdin, waits up to the stop timeout,
@@ -1239,6 +1538,10 @@ fn running_state(port: u16, pid: Option<u32>, health: &Health, adopted: bool) ->
     }
 }
 
+fn describe_pid(pid: Option<u32>) -> String {
+    pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+}
+
 fn describe_exit(status: ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("exit code {code}"),
@@ -1368,13 +1671,99 @@ mod tests {
         // No Drive value configured: nothing Drive-related is exported.
         assert!(!env.keys().any(|k| k.starts_with("GOOGLE_DRIVE_")));
 
-        // Without a configured provider the inherited one passes through.
+        // Without a configured provider an inherited one is dropped too: the
+        // server then uses its default, like the panel shows.
         let env = build_env(
             vec![("AI_PROVIDER".into(), "minimax".into())],
             &DesktopConfig::default(),
             &[],
         );
-        assert_eq!(env["AI_PROVIDER"], "minimax");
+        assert!(!env.contains_key("AI_PROVIDER"));
+    }
+
+    #[test]
+    fn inherited_configuration_never_reaches_the_server() {
+        let inherited = [
+            ("OPENAI_API_KEY", "sk-from-env"),
+            ("GEMINI_API_KEY", "legacy-prod"),
+            ("OPENAI_API_BASE_URL", "https://evil.example/v1"),
+            ("OPENAI_IMAGE_MODEL", "from-env"),
+            ("AI_PROVIDER", "gemini"),
+            ("GOOGLE_DRIVE_CLIENT_ID", "env.apps.googleusercontent.com"),
+            ("NODE_ENV", "development"),
+            ("PATH", "/bin"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+        let env = build_env(inherited.clone(), &DesktopConfig::default(), &[]);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["PATH", "WARDROBE_MANAGED_CONFIG"],
+            "{env:?}"
+        );
+
+        // The keychain wins over the environment, and an override still sets
+        // a value whose inherited copy was dropped.
+        let config = DesktopConfig {
+            overrides: vec![OverrideEntry {
+                key: "OPENAI_IMAGE_MODEL".into(),
+                value: "gpt-image-2.5".into(),
+            }],
+            ..Default::default()
+        };
+        let secrets = vec![("OPENAI_API_KEY".to_string(), "sk-keychain".to_string())];
+        let env = build_env(inherited, &config, &secrets);
+        assert_eq!(env["OPENAI_API_KEY"], "sk-keychain");
+        assert_eq!(env["OPENAI_IMAGE_MODEL"], "gpt-image-2.5");
+        assert!(!env.contains_key("OPENAI_API_BASE_URL"));
+        assert!(!env.contains_key("GEMINI_API_KEY"));
+        assert!(!env.contains_key("AI_PROVIDER"));
+    }
+
+    #[test]
+    fn partial_drive_configuration_is_not_completed_by_the_environment() {
+        use crate::config::GoogleDriveConfig;
+        let config = DesktopConfig {
+            google_drive: GoogleDriveConfig {
+                client_id: "panel.apps.googleusercontent.com".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let env = build_env(
+            vec![
+                ("GOOGLE_DRIVE_FOLDER_ID".into(), "env-folder".into()),
+                ("GOOGLE_DRIVE_CLIENT_SECRET".into(), "GOCSPX-env".into()),
+            ],
+            &config,
+            &[],
+        );
+        assert_eq!(
+            env["GOOGLE_DRIVE_CLIENT_ID"],
+            "panel.apps.googleusercontent.com"
+        );
+        assert!(!env.contains_key("GOOGLE_DRIVE_FOLDER_ID"));
+        assert!(!env.contains_key("GOOGLE_DRIVE_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn stripped_keys() {
+        for key in [
+            "NODE_OPTIONS",
+            "NODE_ENV",
+            "NODE_PATH",
+            "AI_PROVIDER",
+            "GEMINI_API_KEY",
+            "WARDROBE_MODEL_REFERENCE",
+            "MINIMAX_API_BASE_URL",
+            "OPENROUTER_VISION_MODEL",
+            "GOOGLE_DRIVE_REDIRECT_URI",
+        ] {
+            assert!(is_stripped_env_key(key), "{key}");
+        }
+        for key in ["PATH", "HOME", "OPENAI", "GEMINI", "NODE", "", "ÄPFEL", "É"] {
+            assert!(!is_stripped_env_key(key), "{key}");
+        }
     }
 
     #[cfg(windows)]
@@ -1384,6 +1773,13 @@ mod tests {
             vec![
                 ("Path".into(), "C:\\bin".into()),
                 ("node_options".into(), "--x".into()),
+                ("openai_api_key".into(), "sk-env".into()),
+                ("Gemini_Api_Key_Prod".into(), "prod-env".into()),
+                ("ai_provider".into(), "gemini".into()),
+                ("google_drive_folder_id".into(), "folder".into()),
+                // Non-ASCII names must not panic the byte-wise prefix check.
+                ("ÄPFEL".into(), "1".into()),
+                ("Ö".into(), "2".into()),
             ],
             &DesktopConfig {
                 overrides: vec![OverrideEntry {
@@ -1394,13 +1790,102 @@ mod tests {
             },
             &[],
         );
-        assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("NODE_OPTIONS")));
+        for stripped in [
+            "NODE_OPTIONS",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY_PROD",
+            "AI_PROVIDER",
+            "GOOGLE_DRIVE_FOLDER_ID",
+        ] {
+            assert!(
+                !env.keys().any(|k| k.eq_ignore_ascii_case(stripped)),
+                "{stripped}: {env:?}"
+            );
+        }
+        assert_eq!(env["ÄPFEL"], "1");
+        assert_eq!(env["Ö"], "2");
         let paths: Vec<_> = env
             .keys()
             .filter(|k| k.eq_ignore_ascii_case("PATH"))
             .collect();
         assert_eq!(paths.len(), 1);
         assert_eq!(env["PATH"], "C:\\other");
+    }
+
+    /// A loopback server answering every request with `/api/health` JSON.
+    fn fake_health_server(managed: bool, version: &str) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = serde_json::json!({
+            "ok": true, "version": version, "dataDir": "/d", "cacheDir": "/c",
+            "managed": managed, "pid": 4242, "uptime": 1
+        })
+        .to_string();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    fn adoption_manager() -> SidecarManager {
+        SidecarManager::new(
+            // Never spawned: the port is always taken by the fake server.
+            Box::new(|| Command::new("wardrobe-test-never-spawned")),
+            "1.0.0",
+            LogBuffer::new(50, None, LOG_ROTATE_BYTES),
+            Timing::default(),
+        )
+    }
+
+    fn adoption_spec(port: u16) -> LaunchSpec {
+        LaunchSpec {
+            port,
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn an_unmanaged_server_of_the_same_version_is_not_adopted() {
+        let port = fake_health_server(false, "1.0.0");
+        let manager = adoption_manager();
+        let state = manager.start(&adoption_spec(port));
+        let ServerState::Failed { reason, .. } = state else {
+            panic!("{state:?}")
+        };
+        assert_eq!(
+            reason,
+            format!("Port {port} is used by a Wardrobe server that is not the desktop app (e.g. `npm run start`). Stop it or choose another port in Settings.")
+        );
+        assert_eq!(manager.child_pid(), None);
+    }
+
+    #[test]
+    fn a_managed_server_of_the_same_version_is_adopted() {
+        let port = fake_health_server(true, "1.0.0");
+        let manager = adoption_manager();
+        let state = manager.start(&adoption_spec(port));
+        assert!(
+            matches!(
+                state,
+                ServerState::Running {
+                    adopted: true,
+                    pid: None,
+                    ..
+                }
+            ),
+            "{state:?}"
+        );
+        assert_eq!(manager.stop(), ServerState::Stopped);
     }
 
     #[test]
@@ -1483,6 +1968,63 @@ mod tests {
         assert!(parse_health_response(b"HTTP/1.1 404 Not Found\r\n\r\n{\"ok\":true}").is_none());
         assert!(parse_health_response(b"HTTP/1.1 200 OK\r\n\r\n<html>").is_none());
         assert!(parse_health_response(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":false}").is_none());
+        // A server shutting down is not a ready one.
+        assert!(parse_health_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"ok\":false,\"shuttingDown\":true,\"version\":\"1.0.0\",\"pid\":7}").is_none());
+    }
+
+    #[test]
+    fn server_probe_parsing() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"version\":\"1.0.0\",\"managed\":true,\"pid\":42}";
+        match parse_server_response(ok) {
+            ServerProbe::Ready(health) => {
+                assert_eq!(health.version, "1.0.0");
+                assert_eq!(health.pid, Some(42));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let draining = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n{\"ok\":false,\"shuttingDown\":true,\"version\":\"0.9.0\",\"pid\":7}";
+        assert_eq!(
+            parse_server_response(draining),
+            ServerProbe::ShuttingDown {
+                pid: Some(7),
+                version: "0.9.0".into()
+            }
+        );
+        let no_pid = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"shuttingDown\":true}";
+        assert_eq!(
+            parse_server_response(no_pid),
+            ServerProbe::ShuttingDown {
+                pid: None,
+                version: String::new()
+            }
+        );
+
+        // 503 without a body (a proxy, another program) or without the flag.
+        assert_eq!(
+            parse_server_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n"),
+            ServerProbe::None
+        );
+        assert_eq!(
+            parse_server_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"error\":{\"code\":\"server_shutting_down\"}}"),
+            ServerProbe::None
+        );
+        assert_eq!(
+            parse_server_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"shuttingDown\":false}"),
+            ServerProbe::None
+        );
+        // Malformed answers.
+        assert_eq!(
+            parse_server_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"shuttingDown\":tru"),
+            ServerProbe::None
+        );
+        assert_eq!(
+            parse_server_response(b"HTTP/1.1 200 OK\r\n\r\n<html>"),
+            ServerProbe::None
+        );
+        assert_eq!(parse_server_response(b"garbage"), ServerProbe::None);
+        assert_eq!(parse_server_response(b""), ServerProbe::None);
+        assert_eq!(parse_server_response(&[0xff, 0xfe]), ServerProbe::None);
     }
 
     #[test]
@@ -1555,6 +2097,228 @@ mod tests {
         assert!(!dir.path().join("logs").join("server.log.1.1").exists());
     }
 
+    const TEST_LOG_MAX: u64 = 200;
+
+    fn push_lines(logs: &LogBuffer, range: std::ops::Range<usize>, path: &Path) {
+        for i in range {
+            logs.push("err", &format!("message number {i:03} with some padding"));
+            let len = file_len(path);
+            assert!(len <= 2 * TEST_LOG_MAX, "server.log is {len} bytes");
+        }
+    }
+
+    fn file_len(path: &Path) -> u64 {
+        fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn rotation_warnings(logs: &LogBuffer) -> usize {
+        logs.lines(None)
+            .iter()
+            .filter(|l| l.stream == "app" && l.text.contains("cannot rotate"))
+            .count()
+    }
+
+    /// `server.log.1` as a non-empty directory: removing it, renaming onto it
+    /// and renaming the copy onto it all fail, on every OS.
+    fn block_rotation_with_directory(path: &Path) -> PathBuf {
+        let rotated = rotated_path(path);
+        fs::create_dir_all(&rotated).unwrap();
+        fs::write(rotated.join("keep"), "untouched").unwrap();
+        rotated
+    }
+
+    fn assert_directory_untouched(rotated: &Path) {
+        assert!(rotated.is_dir());
+        assert_eq!(fs::read_dir(rotated).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(rotated.join("keep")).unwrap(),
+            "untouched"
+        );
+    }
+
+    /// Moves the last failed attempt more than the retry interval back.
+    fn expire_retry_interval(logs: &LogBuffer) {
+        let mut guard = lock(&logs.file);
+        let file = guard.as_mut().unwrap();
+        assert!(
+            file.rotation_blocked_since.is_some(),
+            "rotation is not blocked"
+        );
+        file.rotation_blocked_since =
+            Instant::now().checked_sub(LOG_RETRY_INTERVAL + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn blocked_rotation_at_startup_does_not_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs").join("server.log");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{}\n", "x".repeat(300))).unwrap();
+        let rotated = block_rotation_with_directory(&path);
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        push_lines(&logs, 0..20, &path);
+
+        assert_eq!(rotation_warnings(&logs), 1);
+        let lines = logs.lines(None);
+        assert_eq!(lines[0].stream, "app", "the warning comes before its line");
+        assert!(lines[0].text.contains("server.log"), "{}", lines[0].text);
+        assert!(lines[1].text.contains("message number 000"));
+        assert_eq!(lines.iter().filter(|l| l.stream == "err").count(), 20);
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(
+            current.contains("message number 000"),
+            "written below the cap"
+        );
+        assert!(
+            !current.contains("message number 019"),
+            "dropped above the cap"
+        );
+        assert_directory_untouched(&rotated);
+        assert!(!rotated_tmp_path(&path).exists());
+    }
+
+    #[test]
+    fn log_file_over_twice_the_limit_gets_no_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let old = "x".repeat(2 * TEST_LOG_MAX as usize + 50);
+        fs::write(&path, &old).unwrap();
+        let rotated = block_rotation_with_directory(&path);
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        for i in 0..5 {
+            logs.push("out", &format!("line {i}"));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(rotation_warnings(&logs), 1);
+        assert_eq!(logs.lines(None).len(), 6);
+        assert_directory_untouched(&rotated);
+    }
+
+    #[test]
+    fn blocked_rotation_during_use_suspends_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs").join("server.log");
+        let rotated = block_rotation_with_directory(&path);
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        push_lines(&logs, 0..20, &path);
+        assert_eq!(rotation_warnings(&logs), 1);
+        assert_directory_untouched(&rotated);
+        assert!(!rotated_tmp_path(&path).exists());
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("message number 000"));
+
+        // Unblocked, but the last attempt is recent: no retry yet.
+        fs::remove_dir_all(&rotated).unwrap();
+        push_lines(&logs, 20..21, &path);
+        assert!(!rotated.exists(), "retried within {LOG_RETRY_INTERVAL:?}");
+
+        // After the interval the next line rotates.
+        expire_retry_interval(&logs);
+        push_lines(&logs, 21..22, &path);
+        let old = fs::read_to_string(&rotated).unwrap();
+        assert!(old.contains("message number 000"), "{old}");
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(current.contains("message number 021"));
+        assert!(!current.contains("message number 000"));
+        assert!(lock(&logs.file)
+            .as_ref()
+            .unwrap()
+            .rotation_blocked_since
+            .is_none());
+
+        // A new episode gets a new warning.
+        fs::remove_file(&rotated).unwrap();
+        block_rotation_with_directory(&path);
+        push_lines(&logs, 22..40, &path);
+        assert_eq!(rotation_warnings(&logs), 2);
+        assert_directory_untouched(&rotated);
+    }
+
+    /// `server.log` held open without delete sharing (an editor, a log
+    /// viewer): renaming fails, so the file is copied to `.1` and emptied.
+    /// This also needs the write (not append) handle for `set_len`.
+    #[cfg(windows)]
+    #[test]
+    fn locked_log_file_is_copied_and_truncated() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        fs::write(&path, "").unwrap();
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        for i in 0..10 {
+            logs.push("err", &format!("message number {i:03} with some padding"));
+            assert!(file_len(&path) <= TEST_LOG_MAX);
+        }
+        assert_eq!(rotation_warnings(&logs), 0);
+        let rotated = fs::read_to_string(rotated_path(&path)).unwrap();
+        assert!(rotated.contains("err | message number"), "{rotated}");
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(current.contains("message number 009"));
+        assert!(!current.contains("message number 000"));
+        assert!(!rotated_tmp_path(&path).exists());
+        drop(holder);
+    }
+
+    /// `server.log.1` held open without delete sharing: it can be neither
+    /// removed nor replaced, so rotation is suspended.
+    #[cfg(windows)]
+    #[test]
+    fn locked_rotated_file_suspends_rotation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let rotated = rotated_path(&path);
+        fs::write(&rotated, "old").unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&rotated)
+            .unwrap();
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        push_lines(&logs, 0..20, &path);
+        assert_eq!(rotation_warnings(&logs), 1);
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "old");
+        assert!(!rotated_tmp_path(&path).exists());
+        drop(holder);
+    }
+
+    /// A log folder the user cannot write to (for example created by a run
+    /// under `sudo`): renaming and copying fail, so rotation is suspended.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_log_dir_suspends_rotation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let path = logs_dir.join("server.log");
+        fs::write(&path, format!("{}\n", "x".repeat(300))).unwrap();
+        fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = logs_dir.join("probe");
+        if fs::write(&probe, "").is_ok() {
+            // Running as root: permissions are not enforced.
+            let _ = fs::remove_file(&probe);
+            fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: the log folder stays writable (root?)");
+            return;
+        }
+        let logs = LogBuffer::new(100, Some(path.clone()), TEST_LOG_MAX);
+        push_lines(&logs, 0..20, &path);
+        assert_eq!(rotation_warnings(&logs), 1);
+        assert!(!rotated_path(&path).exists());
+        assert!(!rotated_tmp_path(&path).exists());
+        fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn timestamps() {
         assert_eq!(utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
@@ -1622,7 +2386,10 @@ mod tests {
             ),
         ];
         let env = build_env(
-            vec![("GOOGLE_DRIVE_CLIENT_ID".into(), "inherited".into())],
+            vec![
+                ("GOOGLE_DRIVE_CLIENT_ID".into(), "inherited".into()),
+                ("GEMINI_API_KEY".into(), "inherited-legacy".into()),
+            ],
             &config,
             &secrets,
         );

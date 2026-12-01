@@ -55,6 +55,31 @@ function readVersion(root) {
   return "0.0.0";
 }
 
+// Writes to stdout/stderr must never take the server down. When the parent
+// that reads the pipes dies (the desktop app killed), Node does not throw:
+// write() returns false and the stream emits "error" (EPIPE) on a later tick,
+// which without a listener is an uncaught exception, exit 1 halfway through
+// the shutdown drain. The listener stays on permanently because a stdio
+// stream keeps failing on every later write. write() returning false is only
+// back pressure, never a failure signal.
+const guardedStreams = new WeakSet();
+const brokenStreams = new WeakSet();
+
+function guardStdioStream(stream) {
+  if (!stream || typeof stream.on !== "function" || guardedStreams.has(stream)) return;
+  guardedStreams.add(stream);
+  stream.on("error", () => { brokenStreams.add(stream); });
+}
+
+/** Writes `text` and a newline to a stdio stream, skipping one whose reader is gone. */
+export function writeLine(stream, text) {
+  guardStdioStream(stream);
+  if (!stream || brokenStreams.has(stream) || stream.destroyed) return;
+  // A SyncWriteStream (stdio redirected to a file) throws instead of emitting.
+  try { stream.write(`${text}\n`); }
+  catch { brokenStreams.add(stream); }
+}
+
 function json(res, status, value) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -119,7 +144,7 @@ export async function startServer(options = {}) {
   const baseEnv = options.env || process.env;
   const resolved = resolveServerOptions(options, baseEnv);
   const { root, dataDir, cacheDir, dist, host, allowedHosts } = resolved;
-  const log = options.log || ((line) => process.stderr.write(`${line}\n`));
+  const log = options.log || ((line) => writeLine(process.stderr, line));
 
   try { await access(path.join(dist, "index.html")); }
   catch { throw new Error(`Built frontend not found at ${path.join(dist, "index.html")}. Run \`npm run build\` first or pass --dist.`); }
@@ -164,7 +189,12 @@ export async function startServer(options = {}) {
   };
   const active = plugins.filter((plugin) => appliesToServe(plugin, config));
 
+  // The port is released only once this process has really finished with the
+  // data folder: a new server (the desktop app relaunched right away) must not
+  // start writing the same files while this one still does. The archive
+  // writers drain even when the server never listened (a failed listen).
   async function closeHttpServer() {
+    await drainArchiveWriters();
     if (!httpServer.listening) return;
     await new Promise((resolve) => {
       httpServer.close(() => resolve());
@@ -173,8 +203,9 @@ export async function startServer(options = {}) {
   }
 
   // The object plugins receive in configurePreviewServer. googleDriveApi wraps
-  // close() so its sync worker drains before the HTTP server stops, and hooks
-  // httpServer "close" as a second stop signal.
+  // close() so its sync worker drains before the HTTP server stops (and so
+  // before the archive writers drain), and hooks httpServer "close" as a
+  // second stop signal.
   const previewServer = {
     config,
     middlewares: app,
@@ -185,7 +216,47 @@ export async function startServer(options = {}) {
     bindCLIShortcuts() {},
   };
 
+  // Requests in flight are counted so close() lets them finish before the
+  // shutdown drains anything. Once closing, every request gets a 503 on a
+  // connection that closes: the port stays bound until the drain is over, and
+  // /api/health says so, so a client (the desktop app) can tell "still
+  // shutting down" from "ready" and wait instead of adopting this server.
+  let shuttingDown = false;
+  let requestsInFlight = 0;
+  let idleWaiters = [];
+  function requestSettled() {
+    requestsInFlight -= 1;
+    if (requestsInFlight > 0) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+  function requestsIdle() {
+    if (requestsInFlight === 0) return Promise.resolve();
+    return new Promise((resolve) => idleWaiters.push(resolve));
+  }
+
   app.use(createHostAllowlist({ allowedHosts }));
+  app.use((req, res, next) => {
+    if (shuttingDown) {
+      res.setHeader("Connection", "close");
+      const pathname = new URL(req.url || "/", "http://localhost").pathname;
+      if (pathname === "/api/health" && (req.method === "GET" || req.method === "HEAD")) {
+        return json(res, 503, { ok: false, shuttingDown: true, version, pid: process.pid });
+      }
+      return json(res, 503, { error: { code: "server_shutting_down", message: "The Wardrobe server is shutting down.", retryable: true } });
+    }
+    requestsInFlight += 1;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      requestSettled();
+    };
+    res.once("finish", settle);
+    res.once("close", settle);
+    return next();
+  });
   app.use("/api/health", (req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") return json(res, 405, { error: { code: "method_not_allowed" } });
     return json(res, 200, {
@@ -255,9 +326,13 @@ export async function startServer(options = {}) {
     httpServer,
     plugins: active,
     close() {
+      // Stop admitting requests and let the ones in flight finish, then
+      // close: the Drive wrapper drains the sync worker, closeHttpServer
+      // drains the archive writers and only then releases the port.
       closing ||= (async () => {
+        shuttingDown = true;
+        await requestsIdle();
         await previewServer.close();
-        await drainArchiveWriters();
       })();
       return closing;
     },
@@ -313,14 +388,14 @@ export async function main(argv = process.argv.slice(2)) {
       },
     });
   } catch (error) {
-    process.stderr.write(`${error.message}\n\n${HELP}`);
+    writeLine(process.stderr, `${error.message}\n\n${HELP.trimEnd()}`);
     return 2;
   }
   const flags = parsed.values;
-  if (flags.help) { process.stdout.write(HELP); return 0; }
+  if (flags.help) { writeLine(process.stdout, HELP.trimEnd()); return 0; }
   const watchStdin = flags["watch-stdin"] || "auto";
   if (!["auto", "on", "off"].includes(watchStdin)) {
-    process.stderr.write(`Invalid --watch-stdin: ${watchStdin} (expected auto, on or off)\n`);
+    writeLine(process.stderr, `Invalid --watch-stdin: ${watchStdin} (expected auto, on or off)`);
     return 2;
   }
 
@@ -336,26 +411,26 @@ export async function main(argv = process.argv.slice(2)) {
       allowedHosts: flags["allowed-hosts"] || [],
     });
   } catch (error) {
-    process.stderr.write(`wardrobe-server failed to start: ${error?.message || error}\n`);
+    writeLine(process.stderr, `wardrobe-server failed to start: ${error?.message || error}`);
     return 1;
   }
 
-  process.stdout.write(`wardrobe-server listening on ${server.url}\n${READY_LINE}\n`);
+  writeLine(process.stdout, `wardrobe-server listening on ${server.url}\n${READY_LINE}`);
 
   return new Promise((resolve) => {
     let shuttingDown = false;
     const shutdown = (reason) => {
       if (shuttingDown) return;
       shuttingDown = true;
-      process.stderr.write(`wardrobe-server shutting down (${reason})\n`);
+      writeLine(process.stderr, `wardrobe-server shutting down (${reason})`);
       const timer = setTimeout(() => {
-        process.stderr.write(`wardrobe-server forced exit after ${SHUTDOWN_TIMEOUT_MS / 1000} s\n`);
+        writeLine(process.stderr, `wardrobe-server forced exit after ${SHUTDOWN_TIMEOUT_MS / 1000} s`);
         resolve(1);
       }, SHUTDOWN_TIMEOUT_MS);
       timer.unref?.();
       server.close().then(
         () => { clearTimeout(timer); resolve(0); },
-        (error) => { clearTimeout(timer); process.stderr.write(`wardrobe-server shutdown error: ${error?.stack || error}\n`); resolve(1); },
+        (error) => { clearTimeout(timer); writeLine(process.stderr, `wardrobe-server shutdown error: ${error?.stack || error}`); resolve(1); },
       );
     };
     // SIGHUP also fires on Windows when the console window closes (Windows
@@ -384,7 +459,7 @@ function invokedDirectly() {
 
 if (invokedDirectly()) {
   main().then((code) => process.exit(code), (error) => {
-    process.stderr.write(`wardrobe-server crashed: ${error?.stack || error}\n`);
+    writeLine(process.stderr, `wardrobe-server crashed: ${error?.stack || error}`);
     process.exit(1);
   });
 }

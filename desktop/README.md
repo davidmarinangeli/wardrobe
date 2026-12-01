@@ -91,22 +91,55 @@ used for CI or development.
 - Command (release): `<app>/node resources/server/server.cjs --port <port> --host 127.0.0.1
   --root resources/server --dist resources/web --data-dir <data> --cache-dir <cache>
   --watch-stdin on [--allowed-hosts …]`.
-- Environment: the inherited environment minus `NODE_OPTIONS`, `WARDROBE_DATA_DIR`,
-  `WARDROBE_CACHE_DIR`, `WARDROBE_ALLOWED_HOSTS` and `WARDROBE_MANAGED_CONFIG`; then
-  `WARDROBE_MANAGED_CONFIG=1`, the non-secret overrides, `AI_PROVIDER` (when set
-  in the panel) and every stored secret.
+- Environment: the server is configured only by the control panel and the
+  keychain. The inherited environment (on Windows it includes the user
+  variables of `HKCU\Environment`, also those set with `setx`) is passed on
+  without any configuration: every `OPENAI_*`, `OPENROUTER_*`, `GEMINI_*`
+  (including the legacy `GEMINI_API_KEY`), `MINIMAX_*`, `GOOGLE_DRIVE_*` and
+  `WARDROBE_*` variable, `AI_PROVIDER`, `NODE_OPTIONS`, `NODE_ENV` and
+  `NODE_PATH` are dropped (`is_stripped_env_key` in `src/sidecar.rs`;
+  case-insensitive on Windows). Then come `WARDROBE_MANAGED_CONFIG=1`, the
+  non-secret overrides (which can set any non-secret value again), the Google
+  Drive values from the panel, `AI_PROVIDER` (when set in the panel) and every
+  stored secret. The app counts as configured only when the keychain holds a
+  key for the provider chosen in the panel (`openai` when none is chosen).
 - Ready when the server prints `READY` or `/api/health` answers (polled every
   250 ms), within 30 s. Otherwise the process is killed and the state is Failed.
 - Port: fixed (5173 unless changed in the panel). If the port is taken by a
-  Wardrobe server of the same version (for example `npm run start`), the app
-  uses it. Anything else on the port is a failure with a message; the app never
-  picks another port by itself.
+  Wardrobe server of the same version that a desktop app started (`managed` in
+  `/api/health`, for example the server of an app instance that was killed),
+  the app uses it. A server it did not start, such as `npm run start` (which
+  reads the clone's `.env`), is not adopted even at the same version: that is a
+  failure asking to stop it or choose another port, like anything else on the
+  port. A server that answers `/api/health` with `503 shuttingDown` is never
+  adopted, whatever its version: the app logs "waiting for the previous server
+  (pid N) to finish shutting down", stays Starting, and starts its own server
+  once the port is free (at most 12 s, then a failure naming that pid). The app
+  never picks another port by itself.
 - Stop: closes the server's stdin (graceful shutdown) and kills it after 10 s.
   Quit from the tray stops the server; closing the Wardrobe window only hides it.
-  If the app itself is killed, the server sees its stdin close and exits.
+  The server answers 503 to new requests, lets the ones in flight finish, stops
+  the Drive sync, waits for archive writes, and only then releases the port.
+  If the app itself is killed, the server sees its stdin close and shuts down
+  the same way (exit 0: writes to its orphaned stdout/stderr are ignored). An
+  app reopened right away waits for that shutdown instead of adopting the old
+  server.
 - Logs: the last 500 lines in memory (control panel) and
   `<log dir>/server.log`, rotated to `server.log.1` at 5 MB. The shell's own log is
   `<log dir>/desktop.log`.
+  - If another program holds `server.log` open so it cannot be renamed (on
+    Windows, a viewer that opened it without delete sharing), the app copies it
+    to `server.log.1` and empties it in place instead.
+  - If that fails too (`server.log.1` locked or not a file, a log folder the user
+    cannot write to), rotation is suspended: `server.log` keeps growing up to
+    10 MB (2 × 5 MB), later lines stay only in memory, rotation is retried at
+    most every 30 s, and a single warning appears in the control panel's log
+    (and in `desktop.log`) until a rotation succeeds.
+  - If `desktop.log` is over 5 MB and cannot be replaced at launch, the app
+    still starts: the shell logs to stdout only for that run and the warning
+    appears in the control panel's log. Known limit: if `desktop.log` cannot be
+    replaced while the app runs, its new lines wait in memory until it can (the
+    shell writes very few lines).
 
 ## Where things live
 
@@ -156,7 +189,8 @@ key after an update. Choose **Always Allow**.
 
 `WARDROBE_DESKTOP_SECRETS=memory` keeps secrets in memory for the session
 instead of the keychain (manual testing on a machine whose keychain must not be
-touched).
+touched). Enter the keys in the panel in every session: keys exported in the
+shell that starts the app are not used.
 
 ## Updates
 

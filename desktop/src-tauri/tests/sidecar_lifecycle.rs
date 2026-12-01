@@ -3,9 +3,11 @@
 //! directories. They need Node on PATH and a built `dist/` at the repo root
 //! (`npm run build`); without them each test prints why and passes vacuously.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,19 +77,53 @@ fn fixture() -> Fixture {
 }
 
 fn spec(fx: &Fixture, layout: &ServerLayout, port: u16) -> LaunchSpec {
+    spec_with_env(fx, layout, port, &[])
+}
+
+/// Like `spec`, with `extra` appended to the inherited environment (synthetic
+/// entries instead of `set_var`, which would race with the other tests).
+fn spec_with_env(
+    fx: &Fixture,
+    layout: &ServerLayout,
+    port: u16,
+    extra: &[(&str, &str)],
+) -> LaunchSpec {
     let config = DesktopConfig {
         port,
         ..Default::default()
     };
+    let mut inherited_env: Vec<(String, String)> = std::env::vars().collect();
+    inherited_env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     build_launch(LaunchInputs {
         layout,
         config: &config,
         data_dir: &fx.data,
         cache_dir: &fx.cache,
         cwd: &fx.data,
-        inherited_env: std::env::vars().collect(),
+        inherited_env,
         secrets: vec![],
     })
+}
+
+/// `GET http://127.0.0.1:<port><path>` (HTTP/1.0), the JSON body.
+fn get_json(port: u16, path: &str) -> serde_json::Value {
+    let mut stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200"),
+        "{head}"
+    );
+    serde_json::from_str(body.trim()).unwrap()
 }
 
 fn manager(
@@ -474,6 +510,230 @@ fn ready_timeout_kills_the_process() {
     );
 }
 
+/// A stand-in for the previous app instance's server while it drains: every
+/// `/api/health` gets `503 { ok:false, shuttingDown:true, pid }` until
+/// `until` elapses or `release` is set, then the listener closes.
+fn draining_server(
+    until: Duration,
+    release: Arc<AtomicBool>,
+) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + until;
+        while Instant::now() < deadline && !release.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // Port probes connect and hang up without a request.
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&buffer[..n]),
+                            }
+                        }
+                        let body = r#"{"ok":false,"shuttingDown":true,"version":"0.0.1","pid":4242}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn waits_for_a_previous_server_that_is_shutting_down_then_starts_its_own() {
+    if !prerequisites() {
+        return;
+    }
+    let fx = fixture();
+    let (port, draining) = draining_server(Duration::from_secs(2), Arc::new(AtomicBool::new(false)));
+    let (manager, events) = manager(&fx, &app_version(), Timing::default());
+    let started = Instant::now();
+    let state = manager.start(&spec(&fx, &dev_layout(), port));
+    let ServerState::Running {
+        pid,
+        adopted,
+        port: running_port,
+        ..
+    } = state.clone()
+    else {
+        panic!(
+            "expected running, got {state:?}\n{}",
+            manager.logs().tail(40).join("\n")
+        );
+    };
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "start() waited for the draining server"
+    );
+    assert!(!adopted, "a server shutting down is never adopted");
+    assert_eq!(running_port, port);
+    let pid = pid.expect("own child has a pid");
+    assert_eq!(manager.child_pid(), Some(pid));
+    let health = probe_health(port, Duration::from_secs(2)).expect("health answers");
+    assert_eq!(health.pid, Some(pid));
+    let texts: Vec<String> = manager.logs().lines(None).into_iter().map(|l| l.text).collect();
+    assert!(
+        texts.iter().any(|t| t.contains(
+            "waiting for the previous server (pid 4242) to finish shutting down"
+        )),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t.contains("server ready on")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("using that server")));
+    {
+        let events = events.lock().unwrap();
+        let running_at = events.iter().position(|e| e.is_running()).unwrap();
+        assert!(
+            events[..running_at]
+                .iter()
+                .all(|e| matches!(e, ServerState::Starting { .. })),
+            "still Starting while it waits: {events:?}"
+        );
+    }
+    draining.join().unwrap();
+    manager.stop();
+    assert!(wait_for(|| !process_alive(pid), Duration::from_secs(5)));
+}
+
+#[test]
+fn stop_interrupts_the_wait_for_a_previous_server() {
+    let fx = fixture();
+    let release = Arc::new(AtomicBool::new(false));
+    let (port, draining) = draining_server(Duration::from_secs(60), Arc::clone(&release));
+    let (manager, _) = manager(&fx, &app_version(), Timing::default());
+    let starter = manager.clone();
+    let layout = dev_layout();
+    let launch = spec(&fx, &layout, port);
+    let handle = std::thread::spawn(move || starter.start(&launch));
+    assert!(
+        wait_for(
+            || manager
+                .logs()
+                .lines(None)
+                .iter()
+                .any(|l| l.text.contains("waiting for the previous server")),
+            Duration::from_secs(10)
+        ),
+        "{}",
+        manager.logs().tail(20).join("\n")
+    );
+    let stopped = Instant::now();
+    assert_eq!(manager.stop(), ServerState::Stopped);
+    handle.join().unwrap();
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "stop() did not wait for the 12 s budget"
+    );
+    assert_eq!(manager.state(), ServerState::Stopped);
+    assert_eq!(manager.child_pid(), None, "nothing was spawned");
+    release.store(true, Ordering::SeqCst);
+    draining.join().unwrap();
+}
+
+#[test]
+fn a_previous_server_that_never_stops_fails_with_its_own_message() {
+    let fx = fixture();
+    let release = Arc::new(AtomicBool::new(false));
+    let (port, draining) = draining_server(Duration::from_secs(60), Arc::clone(&release));
+    let timing = Timing {
+        previous_shutdown_wait: Duration::from_secs(1),
+        ..Timing::default()
+    };
+    let (manager, _) = manager(&fx, &app_version(), timing);
+    let started = Instant::now();
+    let state = manager.start(&spec(&fx, &dev_layout(), port));
+    let ServerState::Failed {
+        reason,
+        port: failed_port,
+        ..
+    } = state
+    else {
+        panic!("{state:?}")
+    };
+    assert_eq!(failed_port, port);
+    assert!(
+        reason.contains("The previous Wardrobe server (pid 4242) did not stop within 1 s"),
+        "{reason}"
+    );
+    assert!(!reason.contains("another program"), "{reason}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(manager.child_pid(), None);
+    release.store(true, Ordering::SeqCst);
+    draining.join().unwrap();
+}
+
+#[test]
+fn a_server_whose_parent_vanished_still_exits_cleanly() {
+    // The desktop app killed: the server's stdout and stderr lose their
+    // reader, then stdin ends. The shutdown must not die on the broken pipes.
+    if !prerequisites() {
+        return;
+    }
+    let fx = fixture();
+    let launch = spec(&fx, &dev_layout(), free_port());
+    let mut command = Command::new("node");
+    command
+        .args(&launch.args)
+        .env_clear()
+        .envs(&launch.env)
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, as the app does
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match lines.next() {
+            Some(Ok(line)) if line == "READY" => break,
+            Some(Ok(_)) if Instant::now() < deadline => {}
+            other => {
+                let _ = child.kill();
+                panic!("no READY line: {other:?}");
+            }
+        }
+    }
+    drop(lines);
+    drop(stderr);
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the server did not exit within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+
 #[test]
 fn stop_interrupts_a_start_that_is_still_waiting() {
     let node = Command::new("node")
@@ -511,4 +771,45 @@ fn stop_interrupts_a_start_that_is_still_waiting() {
     );
     assert!(wait_for(|| !process_alive(pid), Duration::from_secs(5)));
     assert_eq!(manager.state(), ServerState::Stopped);
+}
+
+#[test]
+fn keys_and_provider_from_the_environment_do_not_reach_the_server() {
+    if !prerequisites() {
+        return;
+    }
+    let fx = fixture();
+    let (manager, _) = manager(&fx, &app_version(), Timing::default());
+    let port = free_port();
+    let launch = spec_with_env(
+        &fx,
+        &dev_layout(),
+        port,
+        &[
+            ("OPENAI_API_KEY", "sk-from-the-environment"),
+            ("OPENROUTER_API_KEY", "or-from-the-environment"),
+            ("GEMINI_API_KEY", "legacy-from-the-environment"),
+            ("GEMINI_API_KEY_TEST", "test-from-the-environment"),
+            ("GEMINI_API_KEY_PROD", "prod-from-the-environment"),
+            ("MINIMAX_API_KEY", "mm-from-the-environment"),
+            ("AI_PROVIDER", "gemini"),
+        ],
+    );
+    let state = manager.start(&launch);
+    assert!(
+        state.is_running(),
+        "{state:?}\n{}",
+        manager.logs().tail(40).join("\n")
+    );
+    let providers = get_json(port, "/api/setup/providers");
+    manager.stop();
+    assert_eq!(providers["provider"], "openai", "{providers}");
+    let configured = providers["configured"]
+        .as_object()
+        .unwrap_or_else(|| panic!("configured is an object: {providers}"));
+    assert!(!configured.is_empty(), "{providers}");
+    assert!(
+        configured.values().all(|v| v == false),
+        "no provider is configured: {providers}"
+    );
 }

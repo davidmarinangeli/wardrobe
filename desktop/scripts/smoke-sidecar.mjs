@@ -14,10 +14,14 @@
  *    (sharp, onnxruntime-node, @huggingface/transformers, ipx).
  * 2. Starts binaries/node-<triple> resources/server/server.cjs exactly like the
  *    shell does (managed mode, temporary data and cache directories, piped
- *    stdin, NODE_OPTIONS cleared, a working directory outside the repo).
+ *    stdin, inherited configuration stripped by the shell's rule, a working
+ *    directory outside the repo).
  * 3. Waits for READY, then checks /api/health (ok, managed, paths, version)
  *    and that / serves the web app.
  * 4. Closes stdin and expects a clean exit (code 0) within 15 s.
+ * 5. Starts it again and plays a vanished parent (the app killed): destroys
+ *    its stdout and stderr pipes, then closes stdin, and still expects exit 0
+ *    within 15 s. A broken stdio pipe must not turn the shutdown into a crash.
  */
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -30,12 +34,24 @@ import {
 const READY_TIMEOUT_MS = 30_000;
 const EXIT_TIMEOUT_MS = 15_000;
 
-function sidecarEnv(extra = {}) {
-  const env = { ...process.env, ...extra };
-  for (const key of Object.keys(env)) {
-    if (/^(NODE_OPTIONS|WARDROBE_DATA_DIR|WARDROBE_CACHE_DIR|WARDROBE_ALLOWED_HOSTS)$/i.test(key)) delete env[key];
+// The same rule as `is_stripped_env_key` in src-tauri/src/sidecar.rs: no
+// configuration reaches the sidecar from the environment (keys, provider,
+// base URLs, Drive values, WARDROBE_* locations, NODE_OPTIONS/ENV/PATH).
+// Case-insensitive everywhere here; the shell is case-sensitive off Windows,
+// which only matters for names no real setup uses.
+const STRIPPED_ENV_KEY = /^(?:(?:OPENAI|OPENROUTER|GEMINI|MINIMAX|GOOGLE_DRIVE|WARDROBE)_.*|AI_PROVIDER|NODE_OPTIONS|NODE_ENV|NODE_PATH)$/i;
+
+export function isStrippedEnvKey(key) {
+  return STRIPPED_ENV_KEY.test(key);
+}
+
+/** The inherited environment without stripped keys, then `extra`. */
+export function sidecarEnv(extra = {}, inherited = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(inherited)) {
+    if (!isStrippedEnvKey(key)) env[key] = value;
   }
-  return env;
+  return { ...env, ...extra };
 }
 
 function runCapture(command, args, options) {
@@ -84,6 +100,41 @@ export function sidecarLayout({ target, app } = {}) {
   return { node: path.join(root, `node${target.exe}`), serverDir: path.join(root, "server"), webDir: path.join(root, "web") };
 }
 
+/** Spawns the sidecar; `ready` resolves on READY, `exited` on exit. */
+function launchSidecar(node, args, options) {
+  const child = spawn(node, args, { ...options, stdio: ["pipe", "pipe", "pipe"] });
+  const lines = [];
+  let url = null;
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no READY line within ${READY_TIMEOUT_MS / 1000} s`)), READY_TIMEOUT_MS);
+    let buffer = "";
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, index).replace(/\r$/, "");
+        buffer = buffer.slice(index + 1);
+        lines.push(`out: ${line}`);
+        const match = /^wardrobe-server listening on (http:\/\/\S+)$/.exec(line);
+        if (match) url = match[1];
+        if (line === "READY") { clearTimeout(timer); resolve(url); }
+      }
+    });
+    child.on("exit", (code) => { clearTimeout(timer); reject(new Error(`server exited with ${code} before READY`)); });
+  });
+  child.stderr.on("data", (chunk) => { for (const line of String(chunk).split(/\r?\n/)) if (line) lines.push(`err: ${line}`); });
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+  return { child, ready, exited, lines };
+}
+
+/** Resolves with the exit, or null after EXIT_TIMEOUT_MS (the child is then killed). */
+async function exitWithin(child, exited) {
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), EXIT_TIMEOUT_MS).unref());
+  const exit = await Promise.race([exited, timeout]);
+  if (!exit) child.kill();
+  return exit;
+}
+
 async function checkNativeModules(node, serverDir) {
   const result = await runCapture(node, ["-e", NATIVE_CHECK], { cwd: serverDir, env: sidecarEnv() });
   if (result.code !== 0) throw new Error(`native module check failed (exit ${result.code}):\n${result.stderr}${result.stdout}`);
@@ -114,30 +165,10 @@ export async function smoke({ target, port = 0, keep = false, app } = {}) {
       "--cache-dir", cacheDir,
       "--watch-stdin", "on",
     ];
-    const child = spawn(node, args, { cwd: work, env: sidecarEnv({ WARDROBE_MANAGED_CONFIG: "1" }), stdio: ["pipe", "pipe", "pipe"] });
-    const lines = [];
-    let url = null;
-    const ready = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`no READY line within ${READY_TIMEOUT_MS / 1000} s`)), READY_TIMEOUT_MS);
-      let buffer = "";
-      child.stdout.on("data", (chunk) => {
-        buffer += chunk;
-        let index;
-        while ((index = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, index).replace(/\r$/, "");
-          buffer = buffer.slice(index + 1);
-          lines.push(`out: ${line}`);
-          const match = /^wardrobe-server listening on (http:\/\/\S+)$/.exec(line);
-          if (match) url = match[1];
-          if (line === "READY") { clearTimeout(timer); resolve(); }
-        }
-      });
-      child.on("exit", (code) => { clearTimeout(timer); reject(new Error(`server exited with ${code} before READY`)); });
-    });
-    child.stderr.on("data", (chunk) => { for (const line of String(chunk).split(/\r?\n/)) if (line) lines.push(`err: ${line}`); });
-    const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+    const options = { cwd: work, env: sidecarEnv({ WARDROBE_MANAGED_CONFIG: "1" }) };
+    const { child, ready, exited, lines } = launchSidecar(node, args, options);
     try {
-      await ready;
+      const url = await ready;
       if (!url) throw new Error("no listening line before READY");
       const health = await (await fetch(`${url}/api/health`)).json();
       log(`health: ${JSON.stringify(health)}`);
@@ -161,11 +192,25 @@ export async function smoke({ target, port = 0, keep = false, app } = {}) {
       throw new Error(`${error.message}\n--- sidecar output ---\n${lines.join("\n")}`);
     }
     child.stdin.end();
-    const timeout = new Promise((resolve) => setTimeout(() => resolve(null), EXIT_TIMEOUT_MS).unref());
-    const exit = await Promise.race([exited, timeout]);
-    if (!exit) { child.kill(); throw new Error(`server did not exit within ${EXIT_TIMEOUT_MS / 1000} s after stdin closed`); }
+    const exit = await exitWithin(child, exited);
+    if (!exit) throw new Error(`server did not exit within ${EXIT_TIMEOUT_MS / 1000} s after stdin closed`);
     if (exit.code !== 0) throw new Error(`server exited with ${exit.code ?? exit.signal} after stdin closed\n${lines.join("\n")}`);
-    log(`sidecar stopped cleanly after stdin closed (exit 0). Smoke test passed for ${target.triple}${app ? ` (${app})` : ""}.`);
+    log("sidecar stopped cleanly after stdin closed (exit 0)");
+
+    // The app killed: nobody reads stdout/stderr any more, then stdin ends.
+    const orphan = launchSidecar(node, args, options);
+    try { await orphan.ready; }
+    catch (error) {
+      orphan.child.kill();
+      throw new Error(`${error.message} (second start)\n--- sidecar output ---\n${orphan.lines.join("\n")}`);
+    }
+    orphan.child.stdout.destroy();
+    orphan.child.stderr.destroy();
+    orphan.child.stdin.end();
+    const orphanExit = await exitWithin(orphan.child, orphan.exited);
+    if (!orphanExit) throw new Error(`server with a vanished parent did not exit within ${EXIT_TIMEOUT_MS / 1000} s`);
+    if (orphanExit.code !== 0) throw new Error(`server with a vanished parent exited with ${orphanExit.code ?? orphanExit.signal} instead of 0\n${orphan.lines.join("\n")}`);
+    log(`sidecar with a vanished parent (stdout/stderr gone, then stdin closed) stopped cleanly (exit 0). Smoke test passed for ${target.triple}${app ? ` (${app})` : ""}.`);
     return { health: true };
   } finally {
     if (!keep) await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

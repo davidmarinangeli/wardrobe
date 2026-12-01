@@ -19,7 +19,8 @@ pub const DEFAULT_PORT: u16 = 5173;
 pub const PROVIDERS: [&str; 4] = ["openai", "openrouter", "gemini", "minimax"];
 
 /// Environment keys the shell sets itself (from dedicated settings or flags).
-/// They are rejected as overrides and stripped from the inherited environment.
+/// They are rejected as overrides. Like every configuration value, they are
+/// also stripped from the inherited environment (`sidecar::is_stripped_env_key`).
 pub const SHELL_OWNED_KEYS: [&str; 6] = [
     "WARDROBE_DATA_DIR",
     "WARDROBE_CACHE_DIR",
@@ -30,7 +31,9 @@ pub const SHELL_OWNED_KEYS: [&str; 6] = [
 ];
 
 /// The non-secret Google Drive values, owned by the panel's Google Drive
-/// section. They are rejected as overrides with a pointer to that section.
+/// section. They are rejected as overrides with a pointer to that section,
+/// and never inherited from the environment, so a partial panel configuration
+/// is not completed by values the panel does not show.
 pub const DRIVE_ENV_KEYS: [&str; 3] = [
     "GOOGLE_DRIVE_CLIENT_ID",
     "GOOGLE_DRIVE_REDIRECT_URI",

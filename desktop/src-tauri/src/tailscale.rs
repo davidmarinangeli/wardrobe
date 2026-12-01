@@ -751,6 +751,14 @@ pub fn classify_answer(status: u16, body: &str, port: u16) -> Attempt {
         403 if body.contains("host_not_allowed") => Attempt::Fatal(
             "Wardrobe refused the tailnet name. Restart the server from Status, then check again.".into(),
         ),
+        // The server answers its health check with 503 `shuttingDown` while
+        // it drains before releasing the port (a stop, a restart, the app
+        // relaunched): a new one follows, so this is worth waiting for.
+        503 if serde_json::from_str::<Value>(body)
+            .is_ok_and(|value| value["shuttingDown"].as_bool() == Some(true)) =>
+        {
+            Attempt::Retry("Wardrobe is shutting down / restarting…".into())
+        }
         502..=504 => Attempt::Retry(format!(
             "Tailscale answered, but Wardrobe did not (HTTP {status}). Is the server running on port {port}?"
         )),
@@ -1324,6 +1332,23 @@ mod tests {
             matches!(classify_answer(502, "", 5173), Attempt::Retry(m) if m.contains("port 5173"))
         );
         assert!(matches!(classify_answer(404, "", 5173), Attempt::Retry(_)));
+    }
+
+    #[test]
+    fn a_server_shutting_down_is_retried_with_its_own_message() {
+        let body = r#"{"ok":false,"shuttingDown":true,"version":"1.2.3","pid":42}"#;
+        assert_eq!(
+            classify_answer(503, body, 5173),
+            Attempt::Retry("Wardrobe is shutting down / restarting…".into())
+        );
+        // A 503 from Tailscale itself (no Wardrobe body) keeps the generic message.
+        assert!(
+            matches!(classify_answer(503, "", 5173), Attempt::Retry(m) if m.contains("port 5173"))
+        );
+        assert!(matches!(
+            classify_answer(503, r#"{"shuttingDown":false}"#, 5173),
+            Attempt::Retry(m) if m.contains("port 5173")
+        ));
     }
 
     /// A one-thread HTTP server that answers each connection with the next canned response.
