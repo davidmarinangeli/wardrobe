@@ -309,7 +309,7 @@ export function createArchiveRequestHandler(dataDir, handler) {
     if (!url.pathname.startsWith("/api/")) return handler(req, res, next);
     // Routes admission lets through without a lease must not take one here
     // either: during maintenance the lease fails and the request would hang.
-    if (isR2AdmissionExempt(req.method, url.pathname) && !activeLease(dataDir)) return handler(req, res, next);
+    if (isAdmissionExempt(req.method, url.pathname) && !activeLease(dataDir)) return handler(req, res, next);
     return trackArchivePromise(dataDir, async () => {
       try { return await handler(req, res, next); }
       catch (error) { return next(error); }
@@ -328,6 +328,22 @@ export function isR2AdmissionExempt(method, pathname) {
   return method === "GET" && (pathname === "/api/cloudflare-r2/status" || pathname === "/api/cloudflare-r2/config");
 }
 
+/** Routes of the local backup plugin: they take a short lease (export capture) or maintenance themselves. */
+export function isLocalBackupRoute(pathname) {
+  return typeof pathname === "string" && (pathname === "/api/local-backup" || pathname.startsWith("/api/local-backup/"));
+}
+
+/**
+ * Requests admission lets through without a writer lease: the R2 exemptions
+ * (`isR2AdmissionExempt`) and every local backup route. A local backup
+ * download can stream for an hour; a lease held for its whole length would
+ * keep every Drive or R2 restore waiting (`withArchiveMaintenance` waits for
+ * leases), so those routes take only the short lease of the export capture.
+ */
+export function isAdmissionExempt(method, pathname) {
+  return isR2AdmissionExempt(method, pathname) || isLocalBackupRoute(pathname);
+}
+
 export function createArchiveAdmissionMiddleware(dataDir) {
   const root = path.resolve(dataDir);
   return function archiveAdmission(req, res, next) {
@@ -337,7 +353,8 @@ export function createArchiveAdmissionMiddleware(dataDir) {
     // report it); their writes and the connection test wait for the lease.
     // R2 archive decisions (preview, choice, restore, sync-now, disable) take
     // maintenance themselves; inside a writer lease they would wait on it.
-    if (isR2AdmissionExempt(req.method, url.pathname)) return next();
+    // Local backup routes take their own short lease (see isAdmissionExempt).
+    if (isAdmissionExempt(req.method, url.pathname)) return next();
     void withArchiveWriteLease(root, () => new Promise((resolve) => {
       // The client can hang up while the lease is being acquired (a page
       // reload aborts its in-flight fetches). Its close event has then already

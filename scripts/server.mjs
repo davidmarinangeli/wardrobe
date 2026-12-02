@@ -18,7 +18,7 @@
  * on its own line once it accepts requests. SIGINT, SIGTERM, SIGHUP (and SIGBREAK on
  * Windows) or the end of stdin shut it down gracefully.
  */
-import { fstatSync, readFileSync } from "node:fs";
+import { fstatSync } from "node:fs";
 import { access } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -27,6 +27,7 @@ import { parseArgs } from "node:util";
 import connect from "connect";
 import sirv from "sirv";
 import { apiPlugins } from "./api-plugins.mjs";
+import { readAppVersion } from "./app-version.mjs";
 import { drainArchiveWriters } from "./archive-coordinator.mjs";
 import { ALLOWED_HOSTS_ENV, createHostAllowlist, parseAllowedHosts } from "./host-allowlist.mjs";
 import { runImportDataCli } from "./data-import.mjs";
@@ -48,18 +49,7 @@ export const PINNED_ENV_KEYS = Object.freeze(["WARDROBE_DATA_DIR", CACHE_DIR_ENV
 const moduleFile = typeof import.meta?.url === "string" ? fileURLToPath(import.meta.url) : null;
 const scriptRoot = moduleFile ? path.resolve(path.dirname(moduleFile), "..") : null;
 
-function readVersion(root) {
-  // eslint-disable-next-line no-undef
-  if (typeof WARDROBE_VERSION === "string" && WARDROBE_VERSION) return WARDROBE_VERSION;
-  for (const dir of [scriptRoot, root]) {
-    if (!dir) continue;
-    try {
-      const version = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")).version;
-      if (typeof version === "string" && version) return version;
-    } catch { /* try the next location */ }
-  }
-  return "0.0.0";
-}
+const readVersion = readAppVersion;
 
 // Writes to stdout/stderr must never take the server down. When the parent
 // that reads the pipes dies (the desktop app killed), Node does not throw:
@@ -144,7 +134,9 @@ export function resolveServerOptions(options = {}, env = process.env) {
 /**
  * Starts the server and resolves once it listens. The returned handle exposes
  * the bound `port`, the `url`, the shared plugin `env` (mutate it in place to
- * change settings at runtime), and `close()` for a graceful shutdown.
+ * change settings at runtime), `close()` for a graceful shutdown and the
+ * `shutdownSignal` that close() aborts first (plugins receive it too, on the
+ * object passed to configurePreviewServer).
  */
 export async function startServer(options = {}) {
   const baseEnv = options.env || process.env;
@@ -217,6 +209,13 @@ export async function startServer(options = {}) {
     });
   }
 
+  // Aborted as soon as close() starts, before it waits for the requests in
+  // flight: plugins end their long transfers with it (a local backup download
+  // can stream for an hour, and a paused client would otherwise hold the
+  // shutdown until the forced exit). It ends transfers only: an archive swap
+  // in progress is never aborted, close() waits for it.
+  const shutdownController = new AbortController();
+
   // The object plugins receive in configurePreviewServer. googleDriveApi wraps
   // close() so its sync worker drains before the HTTP server stops (and so
   // before the archive writers drain), and hooks httpServer "close" as a
@@ -225,6 +224,7 @@ export async function startServer(options = {}) {
     config,
     middlewares: app,
     httpServer,
+    shutdownSignal: shutdownController.signal,
     resolvedUrls: null,
     async close() { await closeHttpServer(); },
     printUrls() {},
@@ -340,12 +340,15 @@ export async function startServer(options = {}) {
     app,
     httpServer,
     plugins: active,
+    shutdownSignal: shutdownController.signal,
     close() {
-      // Stop admitting requests and let the ones in flight finish, then
-      // close: the Drive wrapper drains the sync worker, closeHttpServer
-      // drains the archive writers and only then releases the port.
+      // Stop admitting requests, end the long transfers (shutdownSignal) and
+      // let the other requests in flight finish, then close: the Drive
+      // wrapper drains the sync worker, closeHttpServer drains the archive
+      // writers and only then releases the port.
       closing ||= (async () => {
         shuttingDown = true;
+        shutdownController.abort();
         await requestsIdle();
         await previewServer.close();
       })();

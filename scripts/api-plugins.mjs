@@ -14,6 +14,7 @@ import { browserStateApi } from "./browser-state-api.mjs";
 import { googleDriveApi } from "./google-drive-api.mjs";
 import { cloudflareR2SettingsApi } from "./cloudflare-r2-settings-api.mjs";
 import { cloudflareR2ArchiveApi } from "./cloudflare-r2-archive-api.mjs";
+import { localBackupApi } from "./local-backup-api.mjs";
 
 /**
  * The one ordered list of Wardrobe server plugins, shared by `vite.config.mjs`
@@ -46,6 +47,17 @@ export function apiPlugins({ env, react, onEnvSaved } = {}) {
     wardrobeSetupApi({ env, onEnvSaved }),
     cloudflareR2SettingsApi({ env, onEnvSaved, isBackupActive: () => r2Archive.isBackupActive(), archiveStatus: () => r2Archive.archiveStatus() }),
     r2Archive,
+    // Local backup export (and, from docs/local-backup-feature-06.md, the web
+    // import, which reads the sync state through these accessors).
+    localBackupApi({
+      env,
+      onEnvSaved,
+      sync: {
+        r2Worker: () => r2Archive.getWorker(),
+        r2Manager: () => r2Archive.getManager(),
+        driveWorker: () => drive.getSyncWorker?.() || null,
+      },
+    }),
     preferencesApi({ env }),
     colorProfileApi({ env }),
     variantApi({ env }),
