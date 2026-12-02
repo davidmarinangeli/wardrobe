@@ -443,10 +443,22 @@ export function backupSettingsGroups(manifest) {
 }
 
 /**
+ * `false` for a value that a `.env` loader would not read back verbatim even
+ * though `portableValueError` accepts it: `npm run dev` loads `.env` through
+ * Vite's `loadEnv`, which expands `$NAME` and `${NAME}` (so a backup value
+ * `${OPENAI_API_KEY}` would read another key into this one). No real
+ * provider value contains `$`.
+ */
+function envFileSafe(value) {
+  return typeof value === "string" && !value.includes("$");
+}
+
+/**
  * Writes the chosen settings groups into `<root>/.env`, each group whole or
  * not at all: a group with no key in `settings` is skipped (`empty`), one
- * with an invalid value (in `settings.invalid` or failing
- * `portableValueError`) is skipped (`invalid`). One `updateEnvFile` write.
+ * with an invalid value (in `settings.invalid`, failing `portableValueError`,
+ * or holding a `$` that Vite's `.env` loader would expand) is skipped
+ * (`invalid`). One `updateEnvFile` write.
  *
  * `settings` is `{ config, secrets, invalid }` (as `readBackupSettings`
  * returns; `secrets` may be `{}` when they were not decrypted).
@@ -473,7 +485,7 @@ export async function applySettingsToEnvFile({ root, settings, groups, env = pro
     const values = {};
     for (const [key, value] of [...Object.entries(config), ...Object.entries(secrets)]) if (groupOfKey(key) === group) values[key] = value;
     const groupInvalid = [...invalidKeys].some((key) => groupOfKey(key) === group)
-      || Object.entries(values).some(([key, value]) => portableValueError(key, value) !== null);
+      || Object.entries(values).some(([key, value]) => portableValueError(key, value) !== null || !envFileSafe(value));
     if (groupInvalid) { skipped.push({ group, reason: "invalid" }); continue; }
     if (!Object.keys(values).length) { skipped.push({ group, reason: "empty" }); continue; }
     Object.assign(set, values);

@@ -260,6 +260,10 @@ export async function importDataFolder({
   if (settings === "apply") throw new LocalBackupError("invalid_request", { reason: "settings_need_backup" });
   if (sourceInfo?.isDirectory()) await refuseUnpackedBackup(source);
 
+  // Validation hashes every file of the source: report the phase first, so a
+  // caller with an inactivity timeout (the desktop app) keeps receiving
+  // progress lines while it runs.
+  onProgress?.({ phase: "verifying", files: 0, doneFiles: 0, bytes: 0, doneBytes: 0 });
   const validation = await validateImportSource(source);
   const state = await inspectTarget(target, replace);
   const sourceBytes = summed(validation.inventory);
@@ -399,6 +403,8 @@ function write(stream, text) {
   return new Promise((resolve) => { stream.write(text, () => resolve()); });
 }
 
+const UNEXPECTED_ARGUMENT = "Unexpected argument: this command does not take positional arguments (pass the passphrase with --passphrase-stdin).";
+
 function errorJson(error) {
   if (error instanceof LocalBackupError) return `${JSON.stringify({ error: localBackupErrorPayload(error) })}\n`;
   return `${JSON.stringify({ error: { code: error.code || "import_failed", message: error.message || String(error), ...(error.details || {}) } })}\n`;
@@ -430,7 +436,10 @@ export async function runImportDataCli(argv, {
       },
     }));
   } catch (error) {
-    await write(stderr, `${error.message}\n\n${IMPORT_DATA_HELP}`);
+    // parseArgs quotes a stray positional argument, which could be a
+    // passphrase typed by mistake: that one message is replaced.
+    const message = error?.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL" ? UNEXPECTED_ARGUMENT : error.message;
+    await write(stderr, `${message}\n\n${IMPORT_DATA_HELP}`);
     return IMPORT_DATA_EXIT.invalid;
   }
   if (flags.help) { await write(stdout, IMPORT_DATA_HELP); return IMPORT_DATA_EXIT.ok; }

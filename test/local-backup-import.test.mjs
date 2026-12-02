@@ -14,6 +14,7 @@ import { CONFIG_ENTRY, LocalBackupError, MANIFEST_ENTRY, SECRETS_ENTRY } from ".
 import {
   applySettingsToEnvFile, extractBackup, inspectBackup, readBackupSettings, runBackupInspectCli,
 } from "../scripts/local-backup-import.mjs";
+import { portableValueError } from "../shared/portable-settings.mjs";
 import { DECOY_PATHS, readBackupEntries, seedBackupArchive, sentinelSettings, sha256, tempDir, textSink } from "./helpers/local-backup-fixture.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -585,6 +586,50 @@ test("readBackupSettings reads a folder with backup.json and settings/* like the
   await rejectsWith(applySettingsToEnvFile({ root, settings: fromZip, groups: ["ai"], env: { WARDROBE_MANAGED_CONFIG: "true" } }), "managed_by_desktop");
   const nothing = await applySettingsToEnvFile({ root, settings: fromZip, groups: [], env: {} });
   assert.deepEqual(nothing, { applied: [], skipped: [], shadowed: [], content: null, removed: [] });
+});
+
+test("applySettingsToEnvFile never writes a value with $ (Vite's .env loader would expand it)", async (t) => {
+  const root = await tempDir(t, "wardrobe-lb-env-dollar-");
+  const expanding = { OPENAI_IMAGE_MODEL: "${OPENAI_API_KEY}", GOOGLE_DRIVE_CLIENT_SECRET: "GOCSPX-a$HOME-b" };
+  // The generic validator accepts both: the refusal belongs to the .env sink.
+  for (const [key, value] of Object.entries(expanding)) assert.equal(portableValueError(key, value), null, key);
+  const result = await applySettingsToEnvFile({
+    root,
+    settings: { config: { AI_PROVIDER: "openai", OPENAI_IMAGE_MODEL: expanding.OPENAI_IMAGE_MODEL, GOOGLE_DRIVE_FOLDER_ID: "Folder_12345" }, secrets: { GOOGLE_DRIVE_CLIENT_SECRET: expanding.GOOGLE_DRIVE_CLIENT_SECRET }, invalid: [] },
+    groups: ["ai", "google-drive"],
+    env: {},
+  });
+  assert.deepEqual(result.applied, []);
+  assert.deepEqual(result.skipped, [{ group: "ai", reason: "invalid" }, { group: "google-drive", reason: "invalid" }]);
+  assert.equal(result.content, null);
+  assert.ok(!(await exists(path.join(root, ".env"))));
+});
+
+test("a folder import reports progress before verifying the source, and import-data never echoes a stray argument", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-folder-progress-");
+  const progressOf = (stderr) => stderr.split("\n").filter((line) => line.startsWith("{\"progress\"")).map((line) => JSON.parse(line).progress);
+
+  // An invalid source still produced a progress line while it was verified.
+  const notWardrobe = path.join(base, "not-wardrobe");
+  await mkdir(notWardrobe);
+  await writeFile(path.join(notWardrobe, "notes.txt"), "x");
+  const refused = await runImport(["--from", notWardrobe, "--to", path.join(base, "refused"), "--progress"], { cwd: base });
+  assert.equal(refused.code, IMPORT_DATA_EXIT.invalid);
+  assert.equal(progressOf(refused.stderr)[0]?.phase, "verifying");
+
+  const source = path.join(base, "source");
+  await seedBackupArchive(source, { decoys: false });
+  const imported = await runImport(["--from", source, "--to", path.join(base, "imported"), "--progress"], { cwd: base });
+  assert.equal(imported.code, 0, imported.stderr);
+  const phases = progressOf(imported.stderr).map((state) => state.phase);
+  assert.equal(phases[0], "verifying");
+  assert.ok(phases.includes("extracting") && phases.at(-1) === "placing", phases.join(","));
+
+  const sentinel = "SENTINEL-typed-passphrase-4f1b";
+  const stray = await runImport(["--from", source, "--to", path.join(base, "stray"), sentinel], { cwd: base });
+  assert.equal(stray.code, IMPORT_DATA_EXIT.invalid);
+  assert.match(stray.stderr, /positional/);
+  assert.ok(!stray.stderr.includes(sentinel) && !stray.stdout.includes(sentinel));
 });
 
 // ---------------------------------------------------------------- backup-inspect
