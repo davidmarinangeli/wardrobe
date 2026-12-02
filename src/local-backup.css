@@ -1,0 +1,26 @@
+/* Settings › Local backup. Builds on google-drive-storage.css (drive-settings,
+   drive-alert, drive-hint, drive-actions, buttons); only its own pieces here. */
+
+.local-backup h2 { margin: 0; font-size: 17px; }
+.local-backup code { font-size: 11.5px; overflow-wrap: anywhere; }
+
+.local-backup-card { display: grid; gap: 12px; padding: 15px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--paper-raised); }
+.local-backup-card h3 { margin: 0; font-size: 14px; }
+.local-backup-card > p { margin: 0; font-size: 13px; line-height: 1.5; }
+
+.local-backup-summary { color: var(--ink-soft); }
+
+.local-backup-option { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; line-height: 1.45; cursor: pointer; }
+.local-backup-option input { flex: none; margin: 2px 0 0; accent-color: var(--ink); }
+.local-backup-option:has(input:disabled) { cursor: default; opacity: .7; }
+
+.local-backup-card .drive-actions .primary-button { display: inline-flex; align-items: center; gap: 7px; }
+
+.local-backup-outcome { display: grid; gap: 8px; }
+.local-backup-outcome:empty { display: none; }
+.local-backup-error { display: grid; gap: 6px; }
+.local-backup-error p { margin: 0; }
+.local-backup-problems { display: grid; gap: 3px; margin: 0; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
+.local-backup-more { font-size: 12px; }
+
+.local-backup-steps { display: grid; gap: 6px; margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.5; }

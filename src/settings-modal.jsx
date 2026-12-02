@@ -3,12 +3,14 @@ import { ViewerPanel } from "./components/ViewerPanel.jsx";
 import { CloudflareR2ActivityChip, CloudflareR2BackupSlot, CloudflareR2OfflineNotice, CloudflareR2Settings, R2Badge, useCloudflareR2Storage } from "./cloudflare-r2-storage.jsx";
 import { readR2Resume } from "./cloudflare-r2-storage.js";
 import { ArchiveSettings, GoogleDriveOfflineNotice, useGoogleDriveStorage } from "./google-drive-storage.jsx";
+import { LocalBackupSettings } from "./local-backup.jsx";
 import { AiSettings, useSetupProviders } from "./onboarding.jsx";
 import "./settings-modal.css";
 
 const TABS = [
   { id: "ai", label: "AI" },
   { id: "archive", label: "Cloud backup" },
+  { id: "local", label: "Local backup" },
 ];
 
 /** The Google Drive badge in the provider picker. */
@@ -29,7 +31,8 @@ function defaultProvider(driveStatus, r2Status) {
 }
 
 /**
- * Settings behind the gear: one modal, an AI tab and a Cloud backup tab.
+ * Settings behind the gear: one modal, an AI tab, a Cloud backup tab and a
+ * Local backup tab (export to a zip file; mounted only while shown).
  * Always mounted, because it owns the Google Drive and Cloudflare R2
  * controllers, and those keep running while the modal is closed: Drive's
  * drives the offline notice and the archive-maintenance lock the rest of the
@@ -237,6 +240,11 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
                 onOpenDrive={() => setPickedProvider("drive")}
               />
             </div>
+          </div>
+
+          <div id="settings-panel-local" role="tabpanel" aria-labelledby="settings-tab-local" hidden={tab !== "local"} lang="it">
+            {/* Mounted only while shown: it polls its status only while visible. */}
+            {tab === "local" && <LocalBackupSettings />}
           </div>
         </ViewerPanel>
       )}

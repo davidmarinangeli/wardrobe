@@ -85,7 +85,7 @@ export function App() {
   const [onlyMatches, setOnlyMatches] = useState(false);
   const [aiSetup, setAiSetup] = useState(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
-  // Which Settings tab is open ("ai" | "archive"), or null when Settings is closed.
+  // Which Settings tab is open ("ai" | "archive" | "local"), or null when Settings is closed.
   const [settingsTab, setSettingsTab] = useState(null);
   // `{ provider, action }` for Settings › Cloud backup, from a link or a shortcut.
   const [archiveRequest, setArchiveRequest] = useState(null);
