@@ -14,11 +14,13 @@ const writtenListeners = new Map();
 // Recovery providers run in this order, before any writer. A provider that
 // has not registered a callback (the CLI, or a plugin not configured yet)
 // runs its worker-less default, so an interrupted restore of any provider
-// always blocks or repairs the archive before the first write.
-const DEFAULT_RECOVERY_ORDER = Object.freeze(["google-drive", "cloudflare-r2"]);
+// always blocks or repairs the archive before the first write. "local-backup"
+// is the web import of a local backup (docs/local-backup-feature-06.md).
+const DEFAULT_RECOVERY_ORDER = Object.freeze(["google-drive", "cloudflare-r2", "local-backup"]);
 const DEFAULT_RECOVERIES = Object.freeze({
   "google-drive": async (root) => (await import("./archive-restore.mjs")).recoverArchiveRestore({ dataDir: root }),
   "cloudflare-r2": async (root) => (await import("./cloudflare-r2-recovery.mjs")).recoverR2Restore({ dataDir: root }),
+  "local-backup": async (root) => (await import("./local-backup-recovery.mjs")).recoverLocalBackupImport({ dataDir: root }),
 });
 
 export class ArchiveMaintenanceError extends Error {

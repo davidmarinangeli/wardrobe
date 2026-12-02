@@ -996,6 +996,52 @@ export function createR2SyncWorker({
     });
   }
 
+  /**
+   * Before a web import of a local backup replaces the archive
+   * (docs/local-backup-feature-06.md, rule 4): stops the current cycle and,
+   * when the sync is enabled, persists `paused: true` with
+   * `pausedReason: "local_import"` right away, so a crash during the swap
+   * leaves it paused and the user chooses which copy to keep through the
+   * activation preview (`activate()` clears the reason). Returns the previous
+   * mode `{ enabled, paused, pausedReason }` for `restoreAfterLocalImport`.
+   */
+  async function pauseForLocalImport() {
+    await abortActive();
+    return serialize(async () => {
+      const state = await readState();
+      const previous = { enabled: state.enabled, paused: state.paused, pausedReason: state.pausedReason || null };
+      if (state.enabled) {
+        state.paused = true;
+        state.pausedReason = "local_import";
+      }
+      state.epoch += 1;
+      await writeState(state);
+      tracker.end();
+      return previous;
+    });
+  }
+
+  /**
+   * After a web import that did not replace the archive (an error before the
+   * swap, or an in-process rollback): puts back the mode `pauseForLocalImport`
+   * returned. Only while the pause is still the import's own (`local_import`);
+   * resumes (and runs a cycle) only when the sync was enabled and not paused.
+   */
+  async function restoreAfterLocalImport(previous) {
+    const resumed = await serialize(async () => {
+      const state = await readState();
+      if (!state.enabled || state.pausedReason !== "local_import" || !previous) return false;
+      const resume = previous.enabled && !previous.paused && !state.conflict;
+      state.paused = resume ? false : Boolean(previous.paused);
+      state.pausedReason = resume ? null : (previous.paused ? previous.pausedReason || "archive_decision" : null);
+      state.epoch += 1;
+      await writeState(state);
+      return resume;
+    });
+    if (resumed) queueMicrotask(() => { void runCycle().catch(() => {}); });
+    return getSafeStatus();
+  }
+
   /** Resumes after a cancelled decision (only when enabled and not in conflict). */
   async function resume() {
     const result = await serialize(async () => {
@@ -1097,6 +1143,7 @@ export function createR2SyncWorker({
     isBackupActive: () => lastKnownEnabled,
     async refreshActive() { try { await readState(); } catch { lastKnownEnabled = true; } return lastKnownEnabled; },
     pauseAndDrain, resume, disable, activate, invalidateEpoch, adoptRestoredSnapshot,
+    pauseForLocalImport, restoreAfterLocalImport,
     onFirstCompletedSnapshot(listener) { firstSnapshotListeners.add(listener); return () => firstSnapshotListeners.delete(listener); },
     tracker,
     get lastStateError() { return lastStateError; },

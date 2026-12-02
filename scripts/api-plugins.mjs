@@ -47,8 +47,9 @@ export function apiPlugins({ env, react, onEnvSaved } = {}) {
     wardrobeSetupApi({ env, onEnvSaved }),
     cloudflareR2SettingsApi({ env, onEnvSaved, isBackupActive: () => r2Archive.isBackupActive(), archiveStatus: () => r2Archive.archiveStatus() }),
     r2Archive,
-    // Local backup export (and, from docs/local-backup-feature-06.md, the web
-    // import, which reads the sync state through these accessors).
+    // Local backup export and web import (docs/local-backup-feature-06.md):
+    // the import reads the sync state through these accessors, pauses the R2
+    // sync before it replaces the archive and refuses while Drive syncs.
     localBackupApi({
       env,
       onEnvSaved,
@@ -56,6 +57,7 @@ export function apiPlugins({ env, react, onEnvSaved } = {}) {
         r2Worker: () => r2Archive.getWorker(),
         r2Manager: () => r2Archive.getManager(),
         driveWorker: () => drive.getSyncWorker?.() || null,
+        driveService: () => drive.getService?.() || null,
       },
     }),
     preferencesApi({ env }),

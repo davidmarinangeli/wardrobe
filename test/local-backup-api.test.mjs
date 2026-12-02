@@ -261,13 +261,15 @@ test("cross-origin requests, wrong methods and unknown routes are refused", asyn
   assert.equal(head.status, 405);
   assert.equal((await request(server, "/api/local-backup/export/check")).status, 405);
   assert.equal((await request(server, "/api/local-backup/status", { method: "POST", body: {} })).status, 405);
-  for (const pathname of ["/api/local-backup/import/upload", "/api/local-backup/import/confirm", "/api/local-backup/import/cancel", "/api/local-backup/unknown"]) {
-    const missing = await request(server, pathname, { method: "POST", body: {} });
-    assert.equal(missing.status, 404, pathname);
-    assert.equal(missing.json.error.code, "not_found");
-  }
+  const missing = await request(server, "/api/local-backup/unknown", { method: "POST", body: {} });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.error.code, "not_found");
+  // The import routes exist since docs/local-backup-feature-06.md (see test/local-backup-restore.test.mjs).
+  assert.equal((await request(server, "/api/local-backup/import/upload", { method: "POST", body: {} })).status, 405);
+  assert.equal((await request(server, "/api/local-backup/import/confirm", { method: "POST", body: {} })).status, 400);
+  assert.equal((await request(server, "/api/local-backup/import/cancel", { method: "POST", body: {} })).status, 200);
   const put = await request(server, "/api/local-backup/import/upload", { method: "PUT", body: "zip" });
-  assert.equal(put.status, 404);
+  assert.equal(put.status, 400, "a JSON body is not a zip upload");
 });
 
 test("managed by the desktop app: status says so, every other route answers 409", async (t) => {

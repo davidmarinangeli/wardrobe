@@ -1,23 +1,33 @@
 import path from "node:path";
-import { archiveMaintenanceStatus } from "./archive-coordinator.mjs";
+import { archiveMaintenanceStatus, registerArchiveRecovery } from "./archive-coordinator.mjs";
 import { buildArchiveInventory } from "./archive-store.mjs";
 import { readAppVersion } from "./app-version.mjs";
 import { createPrivateFileGuard } from "./google-drive-api.mjs";
 import { captureExport, collectPortableSettings, LOCAL_BACKUP_DIR, streamExport, toLocalBackupError } from "./local-backup-export.mjs";
 import { backupFileName, LocalBackupError, localBackupSafeError, PLACEHOLDER_SHA256 } from "./local-backup-format.mjs";
+import { recoverLocalBackupImport } from "./local-backup-recovery.mjs";
+import { createLocalBackupImportManager } from "./local-backup-restore.mjs";
 import { isManagedConfig } from "./runtime-config.mjs";
 import { isForwardedSameOriginRequest, isSameOriginRequest } from "./same-origin.mjs";
 
 /**
- * Local backup over HTTP (docs/local-backup-implementation.md, Feature 05):
- * the export only. Routes:
+ * Local backup over HTTP (docs/local-backup-implementation.md, features 05
+ * and 06). Routes:
  *
  *   GET  /api/local-backup/status           { managed, archive, export, import, maintenance }
  *   POST /api/local-backup/export/check     dry-run capture: sizes, settings keys, or the error
  *   GET  /api/local-backup/export/download  the zip itself (?settings=0|1)
+ *   PUT  /api/local-backup/import/upload    raw zip body -> 202 { importId, stage }
+ *   POST /api/local-backup/import/confirm   { importId, actionToken, replaceConfirmed, settings } -> 202
+ *   POST /api/local-backup/import/cancel    { importId? } -> { status }
  *
- * The import routes (`/api/local-backup/import/*`) belong to Feature 06 and
- * answer 404 until then.
+ * The web import (Feature 06) is `createLocalBackupImportManager`
+ * (`local-backup-restore.mjs`): it replaces the archive while the server
+ * runs, under `withArchiveMaintenance`, with the swap journal of
+ * `archive-transaction.mjs`. Its recovery is also the coordinator's default
+ * "local-backup" recovery, so an interrupted swap is resolved before any
+ * writer even when this plugin never starts; the plugin registers the same
+ * function.
  *
  * Rules:
  * - No response ever carries a secret, encrypted or not: the settings are
@@ -32,17 +42,25 @@ import { isForwardedSameOriginRequest, isSameOriginRequest } from "./same-origin
  *   `managed: true`); the other routes answer `409 managed_by_desktop`, the
  *   control panel › Storage owns local backups there.
  * - Shutdown: the standalone server's `shutdownSignal` (or, under Vite, the
- *   wrapped `server.close`) aborts a running download; the close waits until
- *   its hard-link folder is removed.
+ *   wrapped `server.close`) aborts a running download, upload or extraction;
+ *   the close waits until the export's hard-link folder is removed and until
+ *   a running import swap has finished (a swap is never aborted).
  *
  * Options: `env` (the settings object read before `process.env`);
- * `onEnvSaved` and `sync` are accepted for Feature 06 (web import) and unused
- * here. For tests: `appVersion`, `statusCacheMs`, `link` (passed to the capture).
+ * `onEnvSaved` (the standalone server's `.env` reload, after an import applied
+ * settings); `sync` (`{ r2Worker, r2Manager, driveWorker, driveService }`
+ * accessors the import reads its preconditions from). For tests:
+ * `appVersion`, `statusCacheMs`, `link` (passed to the capture), `swapHooks`,
+ * `importHooks`, `statfs`, `processEnv` (the environment that may shadow `.env`).
  */
 
 const ROUTE_PREFIX = "/api/local-backup/";
 const STATUS_CACHE_MS = 10_000;
 const MAX_BODY_BYTES = 4096;
+/** The confirmation carries a passphrase (at most 1024 code points, up to 4 bytes each). */
+const MAX_CONFIRM_BYTES = 16 * 1024;
+/** Upload bodies the import accepts. */
+const UPLOAD_TYPES = new Set(["application/zip", "application/octet-stream", "application/x-zip-compressed"]);
 /** Error details that may reach the browser: paths, key names, reason codes, numbers. Never `reason` (internal codes). */
 const SAFE_DETAILS = Object.freeze(["errors", "paths", "invalid", "requiredBytes", "availableBytes"]);
 /** `Sec-Fetch-Site` values a download is accepted with (absent is accepted too: old browsers, curl). */
@@ -74,12 +92,12 @@ function sendError(res, error) {
   json(res, safe.status || 500, localBackupErrorBody(safe));
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new LocalBackupError("invalid_request");
+    if (size > maxBytes) throw new LocalBackupError("invalid_request");
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
@@ -108,6 +126,9 @@ export function localBackupApi(options = {}) {
   const managed = () => isManagedConfig(setting);
   const statusCacheMs = Number.isFinite(options.statusCacheMs) ? options.statusCacheMs : STATUS_CACHE_MS;
 
+  /** The web import (Feature 06), created in `configResolved`. */
+  let importManager = null;
+
   /** The export in progress: `{ kind: "check" | "download", controller, done }`. */
   let running = null;
   let shuttingDown = false;
@@ -116,6 +137,7 @@ export function localBackupApi(options = {}) {
   function abortTransfers() {
     shuttingDown = true;
     running?.controller.abort();
+    importManager?.abortTransfers();
   }
 
   /** Resolves once the running export (if any) has released its capture. */
@@ -163,7 +185,7 @@ export function localBackupApi(options = {}) {
       managed: managed(),
       archive: statusCache.archive,
       export: { running: Boolean(running) },
-      import: null,
+      import: importManager ? await importManager.status().catch(() => null) : null,
       maintenance: { active: maintenance.active === true, error: typeof maintenance.error === "string" ? maintenance.error : null },
     };
   }
@@ -240,13 +262,56 @@ export function localBackupApi(options = {}) {
     }
   }
 
+  function assertSameOrigin(req) {
+    if (!isSameOriginRequest(req) && !isForwardedSameOriginRequest(req)) throw new LocalBackupError("cross_origin_request");
+  }
+
+  async function upload(req) {
+    const type = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (!UPLOAD_TYPES.has(type)) throw new LocalBackupError("invalid_request");
+    const header = req.headers["content-length"];
+    const contentLength = typeof header === "string" && /^[0-9]{1,16}$/.test(header) ? Number(header) : NaN;
+    if (!Number.isSafeInteger(contentLength) || contentLength < 1) throw new LocalBackupError("invalid_request");
+    return importManager.receiveUpload(req, { contentLength });
+  }
+
+  const isText = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max;
+
+  async function confirmImport(req) {
+    const body = await readJsonBody(req, MAX_CONFIRM_BYTES);
+    const allowed = new Set(["importId", "actionToken", "replaceConfirmed", "settings"]);
+    if (Object.keys(body).some((key) => !allowed.has(key))) throw new LocalBackupError("invalid_request");
+    if (!isText(body.importId, 64) || !isText(body.actionToken, 64)) throw new LocalBackupError("invalid_request");
+    if (body.replaceConfirmed !== undefined && typeof body.replaceConfirmed !== "boolean") throw new LocalBackupError("invalid_request");
+    let settings = null;
+    if (body.settings !== undefined && body.settings !== null) {
+      const value = body.settings;
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new LocalBackupError("invalid_request");
+      if (Object.keys(value).some((key) => key !== "groups" && key !== "passphrase")) throw new LocalBackupError("invalid_request");
+      if (!Array.isArray(value.groups) || value.groups.length > 3 || value.groups.some((group) => typeof group !== "string")) throw new LocalBackupError("invalid_request");
+      if (value.passphrase !== undefined && value.passphrase !== null && typeof value.passphrase !== "string") throw new LocalBackupError("invalid_request");
+      settings = { groups: value.groups, passphrase: value.passphrase ?? null };
+    }
+    return importManager.confirm({ importId: body.importId, actionToken: body.actionToken, replaceConfirmed: body.replaceConfirmed === true, settings });
+  }
+
+  async function cancelImport(req) {
+    const body = await readJsonBody(req);
+    if (Object.keys(body).some((key) => key !== "importId")) throw new LocalBackupError("invalid_request");
+    if (body.importId !== undefined && !isText(body.importId, 64)) throw new LocalBackupError("invalid_request");
+    return importManager.cancel({ importId: body.importId });
+  }
+
   async function handler(req, res, next) {
     const url = new URL(req.url || "/", "http://localhost");
     if (!url.pathname.startsWith(ROUTE_PREFIX)) return next();
     const route = url.pathname.slice(ROUTE_PREFIX.length);
     const method = req.method || "GET";
     try {
-      const routes = { status: "GET", "export/check": "POST", "export/download": "GET" };
+      const routes = {
+        status: "GET", "export/check": "POST", "export/download": "GET",
+        "import/upload": "PUT", "import/confirm": "POST", "import/cancel": "POST",
+      };
       if (!Object.prototype.hasOwnProperty.call(routes, route)) throw new LocalBackupError("not_found");
       if (method !== routes[route]) {
         res.setHeader("Allow", routes[route]);
@@ -255,8 +320,15 @@ export function localBackupApi(options = {}) {
       if (route === "status") return json(res, 200, await statusPayload());
       if (managed()) throw new LocalBackupError("managed_by_desktop");
       if (route === "export/check") {
-        if (!isSameOriginRequest(req) && !isForwardedSameOriginRequest(req)) throw new LocalBackupError("cross_origin_request");
+        assertSameOrigin(req);
         return json(res, 200, await check(req));
+      }
+      if (route.startsWith("import/")) {
+        assertSameOrigin(req);
+        if (!importManager) throw new LocalBackupError("not_found");
+        if (route === "import/upload") return json(res, 202, await upload(req));
+        if (route === "import/confirm") return json(res, 202, await confirmImport(req));
+        return json(res, 200, await cancelImport(req));
       }
       // A plain GET (the page's <a download>): only a request the browser
       // marks as same-origin or user-initiated may start a multi-GB stream.
@@ -264,6 +336,13 @@ export function localBackupApi(options = {}) {
       if (site !== undefined && !DOWNLOAD_FETCH_SITES.has(String(site).toLowerCase())) throw new LocalBackupError("cross_origin_request");
       return await download(req, res, url);
     } catch (error) {
+      // A refused or interrupted upload leaves body bytes unread: answer, then
+      // close the connection instead of keeping a half-read request alive.
+      if (!req.complete && !res.headersSent) {
+        res.shouldKeepAlive = false;
+        res.setHeader("Connection", "close");
+        res.once("finish", () => req.socket?.destroy());
+      }
       return sendError(res, error);
     }
   }
@@ -285,6 +364,8 @@ export function localBackupApi(options = {}) {
       server.close = async function closeAfterLocalBackup(...args) {
         abortTransfers();
         await settled();
+        // A running import swap is never aborted: the close waits for it.
+        await importManager?.stop();
         return closeServer.apply(this, args);
       };
       closeWrapped.add(server);
@@ -296,7 +377,7 @@ export function localBackupApi(options = {}) {
     name: "wardrobe-local-backup-api",
     apply: "serve",
     configResolved(config) {
-      if (config.command === "build") return;
+      if (config.command === "build") return undefined;
       root = config.root;
       dataDir = path.resolve(root, setting("WARDROBE_DATA_DIR") || "data");
       appVersion ||= readAppVersion(root);
@@ -306,10 +387,27 @@ export function localBackupApi(options = {}) {
         publicDir: path.resolve(root, config.publicDir || "public"),
         buildDir: path.resolve(root, config.build?.outDir || "dist"),
       });
+      importManager = createLocalBackupImportManager({
+        dataDir,
+        root,
+        sync: options.sync || {},
+        env: options.processEnv || process.env,
+        onEnvSaved: typeof options.onEnvSaved === "function" ? options.onEnvSaved : null,
+        managed,
+        swapHooks: options.swapHooks || {},
+        testHooks: options.importHooks || {},
+        ...(options.statfs ? { statfs: options.statfs } : {}),
+      });
+      // The coordinator runs the same recovery by default; registering it
+      // keeps it in this root's list like the Drive and R2 plugins.
+      registerArchiveRecovery(dataDir, "local-backup", () => recoverLocalBackupImport({ dataDir }));
+      return importManager.init();
     },
     configureServer: install,
     configurePreviewServer: install,
-    /** `true` while an export check or download runs (Feature 06 refuses an import meanwhile). */
+    /** `true` while an export check or download runs. */
     isExportRunning: () => Boolean(running),
+    /** The web import manager (null before `configResolved`). */
+    getImportManager: () => importManager,
   };
 }
