@@ -28,7 +28,7 @@ function useNow(intervalMs = 30_000) {
  * automatic installation. `id="updates"` is where the tray's
  * "Check for updates…" scrolls to.
  */
-export function UpdatesCard({ updates, onStatus, info }) {
+export function UpdatesCard({ updates, onStatus, info, restoreBusy = false }) {
   const { pending, error, run } = useAction();
   const now = useNow();
   const busy = Boolean(pending) || ["downloading", "ready"].includes(updates?.state);
@@ -50,7 +50,7 @@ export function UpdatesCard({ updates, onStatus, info }) {
         This is Wardrobe <strong data-testid="current-version">v{updates?.current || info?.version || "…"}</strong>.
         {updates?.updatedFrom && <> Updated from v{updates.updatedFrom}.</>}
       </p>
-      <UpdateBody updates={updates} busy={busy} onInstall={install} onSkip={skip} />
+      <UpdateBody updates={updates} busy={busy} installBlocked={restoreBusy} onInstall={install} onSkip={skip} />
       <div className="actions">
         <button type="button" className={updates?.state === "available" && !updates.skipped ? "secondary" : undefined} disabled={busy || checking} onClick={check}>
           {checking ? "Checking…" : "Check for updates"}
@@ -70,7 +70,11 @@ export function UpdatesCard({ updates, onStatus, info }) {
   );
 }
 
-function UpdateBody({ updates, busy, onInstall, onSkip }) {
+// A Cloudflare R2 restore (download or swap) must not be cut by the restart
+// of an update; an upload may be: its multipart resumes after the restart.
+const RESTORE_NOTE = "A restore is in progress. Install the update when it finishes.";
+
+function UpdateBody({ updates, busy, installBlocked = false, onInstall, onSkip }) {
   switch (updates?.state) {
     case "upToDate":
       return <p className="status status-running">Wardrobe is up to date.</p>;
@@ -80,7 +84,7 @@ function UpdateBody({ updates, busy, onInstall, onSkip }) {
           <div className="update-skipped">
             <p>You skipped v{updates.version}. Wardrobe will offer the next version when it is released.</p>
             <div className="actions">
-              <button type="button" className="secondary" disabled={busy} onClick={onInstall}>Install v{updates.version} anyway</button>
+              <button type="button" className="secondary" disabled={busy || installBlocked} onClick={onInstall}>Install v{updates.version} anyway</button>
               <button type="button" className="link" disabled={busy} onClick={() => onSkip(null)}>Stop skipping</button>
             </div>
           </div>
@@ -94,9 +98,10 @@ function UpdateBody({ updates, busy, onInstall, onSkip }) {
             ? <div className="release-notes" data-testid="release-notes"><Markdown text={updates.notes} /></div>
             : <p className="muted">No release notes.</p>}
           <div className="actions">
-            <button type="button" disabled={busy} onClick={onInstall}>Install and restart</button>
+            <button type="button" disabled={busy || installBlocked} onClick={onInstall}>Install and restart</button>
             <button type="button" className="link" disabled={busy} onClick={() => onSkip(updates.version)}>Skip this version</button>
           </div>
+          {installBlocked && <p className="muted" data-testid="update-blocked">{RESTORE_NOTE}</p>}
           <p className="muted">The server stops while the update installs, then Wardrobe restarts on the new version.</p>
         </div>
       );

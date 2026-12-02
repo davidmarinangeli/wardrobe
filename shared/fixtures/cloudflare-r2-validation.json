@@ -1,0 +1,62 @@
+{
+  "comment": "Shared Cloudflare R2 validation cases. Read by test/cloudflare-r2-config.test.mjs (shared/cloudflare-r2-config.mjs), desktop/test-ui/validation.test.js (desktop/src/validation.js) and the Rust tests in desktop/src-tauri/src/config.rs. `normalized` is the value after normalization; `valid` refers to that normalized, non-empty value; `warning` is a non-blocking format hint.",
+  "fields": [
+    { "field": "accountId", "input": "0123456789abcdef0123456789abcdef", "normalized": "0123456789abcdef0123456789abcdef", "valid": true, "warning": false },
+    { "field": "accountId", "input": "  0123456789ABCDEF0123456789ABCDEF ", "normalized": "0123456789abcdef0123456789abcdef", "valid": true, "warning": false },
+    { "field": "accountId", "input": "0123456789abcdef0123456789abcde", "normalized": "0123456789abcdef0123456789abcde", "valid": false, "warning": false },
+    { "field": "accountId", "input": "0123456789abcdef0123456789abcdeg", "normalized": "0123456789abcdef0123456789abcdeg", "valid": false, "warning": false },
+    { "field": "accountId", "input": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com", "normalized": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com", "valid": false, "warning": false },
+
+    { "field": "jurisdiction", "input": "default", "normalized": "default", "valid": true, "warning": false },
+    { "field": "jurisdiction", "input": "EU", "normalized": "eu", "valid": true, "warning": false },
+    { "field": "jurisdiction", "input": "fedramp", "normalized": "fedramp", "valid": false, "warning": false },
+
+    { "field": "bucket", "input": "wardrobe-backup", "normalized": "wardrobe-backup", "valid": true, "warning": false },
+    { "field": "bucket", "input": "abc", "normalized": "abc", "valid": true, "warning": false },
+    { "field": "bucket", "input": "ab", "normalized": "ab", "valid": false, "warning": false },
+    { "field": "bucket", "input": "-wardrobe", "normalized": "-wardrobe", "valid": false, "warning": false },
+    { "field": "bucket", "input": "wardrobe-", "normalized": "wardrobe-", "valid": false, "warning": false },
+    { "field": "bucket", "input": "Wardrobe", "normalized": "Wardrobe", "valid": false, "warning": false },
+    { "field": "bucket", "input": "ward_robe", "normalized": "ward_robe", "valid": false, "warning": false },
+    { "field": "bucket", "input": "ward.robe", "normalized": "ward.robe", "valid": false, "warning": false },
+    { "field": "bucket", "input": "a23456789012345678901234567890123456789012345678901234567890123", "normalized": "a23456789012345678901234567890123456789012345678901234567890123", "valid": true, "warning": false },
+    { "field": "bucket", "input": "a234567890123456789012345678901234567890123456789012345678901234", "normalized": "a234567890123456789012345678901234567890123456789012345678901234", "valid": false, "warning": false },
+
+    { "field": "prefix", "input": "wardrobe", "normalized": "wardrobe", "valid": true, "warning": false },
+    { "field": "prefix", "input": " /wardrobe/backups/ ", "normalized": "wardrobe/backups", "valid": true, "warning": false },
+    { "field": "prefix", "input": "Ward_robe.v2/main-1", "normalized": "Ward_robe.v2/main-1", "valid": true, "warning": false },
+    { "field": "prefix", "input": "wardrobe//backups", "normalized": "wardrobe//backups", "valid": false, "warning": false },
+    { "field": "prefix", "input": "wardrobe/../other", "normalized": "wardrobe/../other", "valid": false, "warning": false },
+    { "field": "prefix", "input": "./wardrobe", "normalized": "./wardrobe", "valid": false, "warning": false },
+    { "field": "prefix", "input": "my wardrobe", "normalized": "my wardrobe", "valid": false, "warning": false },
+    { "field": "prefix", "input": "a/b/c/d/e/f/g/h", "normalized": "a/b/c/d/e/f/g/h", "valid": true, "warning": false },
+    { "field": "prefix", "input": "a/b/c/d/e/f/g/h/i", "normalized": "a/b/c/d/e/f/g/h/i", "valid": false, "warning": false },
+
+    { "field": "accessKeyId", "input": "0123456789abcdef0123456789abcdef", "normalized": "0123456789abcdef0123456789abcdef", "valid": true, "warning": false },
+    { "field": "accessKeyId", "input": " AKIAEXAMPLEKEY123456 ", "normalized": "AKIAEXAMPLEKEY123456", "valid": true, "warning": true },
+    { "field": "accessKeyId", "input": "short", "normalized": "short", "valid": false, "warning": false },
+    { "field": "accessKeyId", "input": "0123456789abcdef 0123456789abcdef", "normalized": "0123456789abcdef 0123456789abcdef", "valid": false, "warning": false },
+
+    { "field": "secretAccessKey", "input": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "normalized": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "valid": true, "warning": false },
+    { "field": "secretAccessKey", "input": "cf-token-value-0123456789abcdefghijklmnop", "normalized": "cf-token-value-0123456789abcdefghijklmnop", "valid": true, "warning": true },
+    { "field": "secretAccessKey", "input": "0123456789abcdef", "normalized": "0123456789abcdef", "valid": false, "warning": false },
+    { "field": "secretAccessKey", "input": "0123456789abcdef0123456789abcdef\n0123456789abcdef", "normalized": "0123456789abcdef0123456789abcdef\n0123456789abcdef", "valid": false, "warning": false }
+  ],
+  "endpointPaste": [
+    { "input": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com", "accountId": "0123456789abcdef0123456789abcdef", "jurisdiction": "default" },
+    { "input": "https://0123456789ABCDEF0123456789ABCDEF.eu.r2.cloudflarestorage.com/wardrobe-backup", "accountId": "0123456789abcdef0123456789abcdef", "jurisdiction": "eu" },
+    { "input": "0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com", "accountId": "0123456789abcdef0123456789abcdef", "jurisdiction": "eu" },
+    { "input": "https://example.com", "accountId": null, "jurisdiction": null },
+    { "input": "0123456789abcdef0123456789abcdef", "accountId": null, "jurisdiction": null }
+  ],
+  "endpoints": [
+    { "accountId": "0123456789abcdef0123456789abcdef", "jurisdiction": "default", "endpoint": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com" },
+    { "accountId": "0123456789abcdef0123456789abcdef", "jurisdiction": "eu", "endpoint": "https://0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com" }
+  ],
+  "hints": [
+    { "input": "abc", "hint": "…" },
+    { "input": "abcdefg", "hint": "…" },
+    { "input": "abcdefgh", "hint": "…efgh" },
+    { "input": "0123456789abcdef0123456789abcdef", "hint": "…cdef" }
+  ]
+}

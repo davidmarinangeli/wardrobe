@@ -1,49 +1,19 @@
-import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, unlink } from "node:fs/promises";
-import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { ARCHIVE_SCHEMA_VERSION, buildArchiveInventory, createRawArchiveSnapshot, hashArchiveFile, isAllowedArchivePath, resolveArchiveFile, validateArchive } from "./archive-store.mjs";
-import { safeArchivePath } from "../shared/portable-assets.mjs";
+import { buildArchiveInventory, createRawArchiveSnapshot, validateArchive } from "./archive-store.mjs";
 import { ArchiveMaintenanceError, archiveMaintenanceStatus, withArchiveMaintenance } from "./archive-coordinator.mjs";
-import { fsyncDirectory } from "./fs-durability.mjs";
+import {
+  applySwapOperations, cleanupTransaction, copyInventory, catalogGeneration as generation, ensurePrivateDir as ensureDir,
+  inventoryFingerprint, journalSave as saveJournalFile, rollbackOperations, safeRelativeArchivePath, saveJson as save,
+  syncDirectory, syncTree, transformRestoredArchive as transform, validInventory, verifyInventoryBytes,
+} from "./archive-transaction.mjs";
 
-const FIELDS = ["itemEdits", "deletedIds", "colorProfile", "declutterKeptIds", "dismissedNudges", "modelTier", "onboardingDismissed", "wornToday"];
+// The swap primitives live in archive-transaction.mjs (shared with the
+// Cloudflare R2 restore). The Drive journal format, its validation and the
+// Drive worker calls below are unchanged.
 const JOURNAL_DISAPPEARED_DURING_READ = Symbol("journal-disappeared-during-read");
 const paths = (root) => { const dir = path.join(path.resolve(root), ".google-drive", "restore"); return { dir, journal: path.join(dir, "restore-journal.json") }; };
-async function ensureDir(dir, create = false) {
-  let s = await lstat(dir).catch((e) => e.code === "ENOENT" ? null : Promise.reject(e));
-  if (s && (s.isSymbolicLink() || !s.isDirectory())) throw new ArchiveMaintenanceError("archive_control_invalid");
-  if (!s && create) { await mkdir(dir, { mode: 0o700 }); s = await lstat(dir); }
-  if (s?.isSymbolicLink() || (s && !s.isDirectory())) throw new ArchiveMaintenanceError("archive_control_invalid");
-  if (s) await chmod(dir, 0o700);
-  return Boolean(s);
-}
-async function syncFile(file, onDurability) {
-  const handle = await open(file, "r");
-  try { await handle.sync(); } finally { await handle.close(); }
-  await onDurability?.("file", file);
-}
-async function save(file, value, onDurability) {
-  const tmp = file + "." + randomUUID() + ".tmp", handle = await open(tmp, "wx", 0o600);
-  try { await handle.writeFile(JSON.stringify(value, null, 2) + "\n"); await handle.sync(); } finally { await handle.close(); }
-  await onDurability?.("file", tmp);
-  await rename(tmp, file);
-  await syncDirectory(path.dirname(file), onDurability);
-}
-function safeRelativeArchivePath(value) {
-  if (typeof value !== "string" || !value || value.includes("\\") || value.includes("\0")) return false;
-  try { return safeArchivePath(value) === value && isAllowedArchivePath(value); } catch { return false; }
-}
-function validInventory(inv) {
-  if (!inv || inv.version !== ARCHIVE_SCHEMA_VERSION || !Array.isArray(inv.files) || inv.files.length > 50_000) return false;
-  const seen = new Set(); let total = 0;
-  return inv.files.every((e) => {
-    if (!e || !safeRelativeArchivePath(e.path) || seen.has(e.path) || !Number.isSafeInteger(e.size) || e.size < 0 || !/^[a-f0-9]{64}$/.test(e.sha256 || "")) return false;
-    total += e.size; if (!Number.isSafeInteger(total) || total > 2 ** 50) return false;
-    seen.add(e.path); return true;
-  }) && inv.files.every((entry, index) => index === 0 || inv.files[index - 1].path.localeCompare(entry.path, "en") <= 0);
-}
 function validTarget(target) {
   return Boolean(target && typeof target === "object" && !Array.isArray(target)
     && /^[a-f0-9]{64}$/.test(target.targetFingerprint || "")
@@ -54,9 +24,6 @@ function validTarget(target) {
 }
 function validSnapshotName(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 255 && !/[\0\r\n]/.test(value);
-}
-function inventoryFingerprint(inventory) {
-  return createHash("sha256").update(Buffer.from(JSON.stringify(inventory))).digest("hex");
 }
 function expectedRestoreProof(journal) {
   return {
@@ -142,86 +109,9 @@ async function readJournal(root) {
   }
   return j;
 }
-async function copyInventory(source, destination, inventory) {
-  await mkdir(destination, { recursive: true, mode: 0o700 });
-  for (const e of inventory.files) {
-    const from = await resolveArchiveFile(source, e.path), to = path.join(destination, ...e.path.split("/"));
-    await mkdir(path.dirname(to), { recursive: true, mode: 0o700 });
-    await pipeline(createReadStream(from), createWriteStream(to, { flags: "wx", mode: 0o600 }));
-    const d = await hashArchiveFile(to); if (d.size !== e.size || d.sha256 !== e.sha256) throw new Error("Archive staging checksum mismatch");
-  }
-}
-async function readCatalog(root, name, fallback) {
-  try { return JSON.parse(await readFile(await resolveArchiveFile(root, name), "utf8")); }
-  catch (e) { if (e.code === "ENOENT") return structuredClone(fallback); throw e; }
-}
-async function generation(root, name) {
-  try { const n = JSON.parse(await readFile(path.join(root, name), "utf8")).archiveGeneration; return Number.isSafeInteger(n) ? n : 0; } catch { return 0; }
-}
-async function transform(incoming, old, onDurability) {
-  const metadata = await readCatalog(incoming, "archive-metadata.json", { schemaVersion: 1, archiveGeneration: 0, referenceSources: {} });
-  const state = await readCatalog(incoming, "browser-state.json", { version: 1, archiveGeneration: 1, revision: 0, migrationSealed: false, migratedFields: [], declutterKeptIds: [], dismissedNudges: [], modelTier: "standard", onboardingDismissed: false, wornToday: { day: "", ids: [] } });
-  const archiveGeneration = Math.max(await generation(old, "archive-metadata.json"), await generation(old, "browser-state.json"), metadata.archiveGeneration || 0, state.archiveGeneration || 0) + 1;
-  await save(path.join(incoming, "archive-metadata.json"), { ...metadata, schemaVersion: 1, archiveGeneration }, onDurability);
-  await save(path.join(incoming, "browser-state.json"), { ...state, version: 1, archiveGeneration, revision: Math.max(state.revision || 0, 0), migrationSealed: true, migratedFields: FIELDS }, onDurability);
-  return archiveGeneration;
-}
-async function entryAt(root, relative) {
-  try { return { path: relative, ...(await hashArchiveFile(await resolveArchiveFile(root, relative))) }; } catch (e) { if (e.code === "ENOENT") return null; throw e; }
-}
-async function syncDirectory(directory, onDurability) {
-  await fsyncDirectory(directory);
-  await onDurability?.("directory", directory);
-}
-async function syncDirectoryChain(directory, root, onDurability) {
-  let current = path.resolve(directory), boundary = path.resolve(root);
-  while (current === boundary || current.startsWith(boundary + path.sep)) {
-    await syncDirectory(current, onDurability);
-    if (current === boundary) break;
-    current = path.dirname(current);
-  }
-}
-async function syncTree(directory, onDurability) {
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const child = path.join(directory, entry.name);
-    if (entry.isDirectory()) await syncTree(child, onDurability);
-    else if (entry.isFile()) await syncFile(child, onDurability);
-    else throw new ArchiveMaintenanceError("archive_control_invalid");
-  }
-  await syncDirectory(directory, onDurability);
-  await syncDirectory(path.dirname(directory), onDurability);
-}
-async function renameWithHook(from, to, hook, label, onDurability, destinationRoot) {
-  await hook?.(label + ":before", { from, to });
-  await rename(from, to);
-  await syncDirectory(path.dirname(from), onDurability);
-  if (path.dirname(to) !== path.dirname(from)) {
-    if (destinationRoot) await syncDirectoryChain(path.dirname(to), destinationRoot, onDurability);
-    else await syncDirectory(path.dirname(to), onDurability);
-  }
-  await hook?.(label + ":after", { from, to });
-}
-async function journalSave(root, j, hook, onDurability) { await hook?.("journal:before", structuredClone(j)); await save(paths(root).journal, j, onDurability); await hook?.("journal:after", structuredClone(j)); }
+async function journalSave(root, j, hook, onDurability) { await saveJournalFile(paths(root).journal, j, hook, onDurability); }
 async function rollback(root, j, onRename, onJournalSave, onDurability, { preserveRestoreProof = true } = {}) {
-  j.phase = "rolling-back"; await journalSave(root, j, onJournalSave, onDurability);
-  for (const op of [...j.operations].reverse()) {
-    const current = await entryAt(root, op.path);
-    if (op.old && !(current?.sha256 === op.old.sha256 && current.size === op.old.size)) {
-      if (current && (!op.next || current.sha256 !== op.next.sha256 || current.size !== op.next.size)) throw new ArchiveMaintenanceError("archive_control_invalid");
-      const backup = path.join(j.rollbackDirectory, ...op.path.split("/")), d = await hashArchiveFile(backup).catch((e) => e.code === "ENOENT" ? null : Promise.reject(e));
-      if (!d || d.sha256 !== op.old.sha256 || d.size !== op.old.size) throw new ArchiveMaintenanceError("archive_control_invalid");
-      const tmp = path.join(j.rollbackDirectory, "restore-" + randomUUID() + ".tmp"); await pipeline(createReadStream(backup), createWriteStream(tmp, { flags: "wx", mode: 0o600 })); await syncFile(tmp, onDurability);
-      const target = path.join(root, ...op.path.split("/")); await mkdir(path.dirname(target), { recursive: true, mode: 0o700 }); await renameWithHook(tmp, target, onRename, "rollback:" + op.path, onDurability, root);
-    } else if (!op.old && current) {
-      if (!op.next || current.sha256 !== op.next.sha256 || current.size !== op.next.size) throw new ArchiveMaintenanceError("archive_control_invalid");
-      await unlink(path.join(root, ...op.path.split("/")));
-      await syncDirectory(path.dirname(path.join(root, ...op.path.split("/"))), onDurability);
-    }
-    await journalSave(root, j, onJournalSave, onDurability);
-  }
-  await verifyInventoryBytes(root, j.previousInventory);
-  j.phase = "rolled-back";
-  await journalSave(root, j, onJournalSave, onDurability);
+  await rollbackOperations(root, j, { journalFile: paths(root).journal, onRename, onJournalSave, onDurability });
   const stateFile = path.join(root, ".google-drive", "sync-state.json");
   try {
     const state = JSON.parse(await readFile(stateFile, "utf8"));
@@ -234,18 +124,7 @@ async function rollback(root, j, onRename, onJournalSave, onDurability, { preser
   } catch (e) { if (e.code !== "ENOENT") throw e; }
 }
 async function cleanup(root, j, onDurability) {
-  await rm(path.join(paths(root).dir, j.id), { recursive: true, force: true });
-  await syncDirectory(paths(root).dir, onDurability);
-  await unlink(paths(root).journal).catch((e) => { if (e.code !== "ENOENT") throw e; });
-  await syncDirectory(paths(root).dir, onDurability);
-}
-
-async function verifyInventoryBytes(root, inventory) {
-  if (JSON.stringify(await buildArchiveInventory(root)) !== JSON.stringify(inventory)) throw new ArchiveMaintenanceError("archive_control_invalid");
-  for (const entry of inventory.files) {
-    const digest = await hashArchiveFile(await resolveArchiveFile(root, entry.path));
-    if (digest.size !== entry.size || digest.sha256 !== entry.sha256) throw new ArchiveMaintenanceError("archive_control_invalid");
-  }
+  await cleanupTransaction(paths(root).dir, paths(root).journal, j.id, onDurability);
 }
 
 async function hasActiveRestoreProof(root) {
@@ -431,20 +310,7 @@ export function createGoogleDriveArchiveManager({ dataDir, service, worker, now 
         const fence = await worker.invalidateAfterRestore({ target: auth.target, restoreAuthorizationId: auth.restoreAuthorizationId, transactionId: id });
         journal.phase = "fenced"; journal.epoch = fence.epoch; await journalSave(root, journal, onJournalSave, onDurability);
         journal.phase = "swapping"; operation = { operationId, stage: "replacing", progress: 35, startedAt, error: null };
-        for (let i = 0; i < journal.operations.length; i += 1) {
-          const op = journal.operations[i], live = path.join(root, ...op.path.split("/")), local = await entryAt(root, op.path);
-          if (local) {
-            if (!op.old || local.size !== op.old.size || local.sha256 !== op.old.sha256) throw Object.assign(new Error("Local archive changed"), { code: "snapshot_changed", status: 409 });
-            const displaced = path.join(tx, "displaced", ...op.path.split("/")); await mkdir(path.dirname(displaced), { recursive: true, mode: 0o700 });
-            op.status = "old-intent"; journal.operationIndex = i; await journalSave(root, journal, onJournalSave, onDurability);
-            await renameWithHook(live, displaced, onRename, "old:" + op.path, onDurability, tx); op.status = "old-moved"; await journalSave(root, journal, onJournalSave, onDurability);
-          }
-          if (op.next) {
-            const source = path.join(incoming, ...op.path.split("/")); await mkdir(path.dirname(live), { recursive: true, mode: 0o700 });
-            op.status = "new-intent"; journal.operationIndex = i; await journalSave(root, journal, onJournalSave, onDurability);
-            await renameWithHook(source, live, onRename, "new:" + op.path, onDurability, root); op.status = "new-moved"; await journalSave(root, journal, onJournalSave, onDurability);
-          }
-        }
+        await applySwapOperations(root, journal, { journalFile: paths(root).journal, transactionDir: tx, onRename, onJournalSave, onDurability });
         const actual = await buildArchiveInventory(root);
         if (JSON.stringify(actual) !== JSON.stringify(next) || !(await validateArchive(root, actual)).valid) throw Object.assign(new Error("Replacement validation failed"), { code: "archive_invalid", status: 409 });
         operation = { operationId, stage: "sync_commit", progress: 85, startedAt, error: null };

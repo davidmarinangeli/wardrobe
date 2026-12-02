@@ -1,5 +1,9 @@
 # Google Drive archive: setup, portability, and recovery
 
+> **The automatic sync is replaced by Cloudflare R2** ([Cloudflare R2 setup](cloudflare-r2-operations.md)). A Drive sync that is already on keeps running until the first complete R2 backup, then turns itself off; both copies stay. New Drive syncs cannot be started (`drive_sync_retired`). Connection, verification and **Ripristina da Google Drive** below remain valid, and restoring from Drive is the migration path to R2.
+
+Cloudflare R2 is configured from the same **Settings › Cloud backup** tab as an alternative destination; see [Cloudflare R2 setup](cloudflare-r2-operations.md).
+
 Wardrobe remains a local-first app. Its configured data directory is authoritative; Google Drive can hold the latest completed portable snapshot. Storage settings work without an AI provider or AI key. Connecting a Google account does not enable backup: choose **Locale + Google Drive** explicitly after connection and folder verification.
 
 ## Configure a personal Google account
@@ -22,7 +26,7 @@ Wardrobe remains a local-first app. Its configured data directory is authoritati
    GOOGLE_DRIVE_FOLDER_ID=
    ```
 
-5. Restart the backend, open **Settings › Archive** from the gear (or the onboarding shortcut), connect the intended account, and verify access to the configured folder. Then explicitly select **Locale + Google Drive** and complete the archive decision shown by the app. The decision is required even for an empty folder. To use storage manually without enabling background synchronization, keep **Solo locale** selected and use **Ripristina da Google Drive** when needed.
+5. Restart the backend, open **Settings › Cloud backup › Google Drive** from the gear (or the onboarding shortcut), connect the intended account, and verify access to the configured folder. Then explicitly select **Locale + Google Drive** and complete the archive decision shown by the app. The decision is required even for an empty folder. To use storage manually without enabling background synchronization, keep **Solo locale** selected and use **Ripristina da Google Drive** when needed.
 
 Changing the account, OAuth client, or folder requires a reconnect and a fresh archive decision. Reconnecting the same account to the same folder (after the session expires, or after changing only the callback or secret) keeps the existing decision: the backup rebinds to the new connection on its next run and resumes. A successful OAuth callback never selects Drive mode for you. If the callback URI or page origin differs from the registered/configured values, correct the configuration and reconnect.
 
@@ -61,6 +65,6 @@ The implementation bounds Drive folder ancestry to 32 levels, listings to 100 pa
 
 **Ripristina da Google Drive** is separate from backup mode and remains available when connected while **Solo locale** is selected. The app first previews and validates a complete Drive snapshot. After the explicit whole-archive confirmation, it blocks new archive mutations, drains work already admitted, pauses outbound synchronization, downloads to private staging, verifies the inventory/catalogs/media, then replaces the complete allowlisted local archive. It does not merge. A successful manual restore advances archive generation to invalidate mounted browser caches and preserves the previously selected storage mode.
 
-Before replacement, the app captures the previous local allowlisted bytes. If validation or replacement fails, it attempts to restore and verify those prior bytes. If recovery cannot be proven complete, the app keeps the private journal/recovery evidence and maintains the mutation gate until recovery can resolve it; the UI reports a repair/recovery error. Do not delete or rename files under `.google-drive/` to work around such an error. Reopen **Settings › Archive** and let startup recovery run, then follow the surfaced status. This protects the prior archive through tested transaction boundaries, but cannot protect against disk/device loss or a user manually deleting recovery data.
+Before replacement, the app captures the previous local allowlisted bytes. If validation or replacement fails, it attempts to restore and verify those prior bytes. If recovery cannot be proven complete, the app keeps the private journal/recovery evidence and maintains the mutation gate until recovery can resolve it; the UI reports a repair/recovery error. Do not delete or rename files under `.google-drive/` to work around such an error. Reopen **Settings › Cloud backup › Google Drive** and let startup recovery run, then follow the surfaced status. This protects the prior archive through tested transaction boundaries, but cannot protect against disk/device loss or a user manually deleting recovery data.
 
 Activation previews distinguish an empty destination from an unreadable, incomplete, or invalid archive. Only a validated choice shown by the preview can enable synchronization. Cancel leaves both copies intact. A manual restore preserves the current local/Drive mode, and disabling Drive never deletes either copy.

@@ -33,3 +33,6 @@ docs/screenshots/*.mov
 # its references from data/, which is ignored above).
 /face-ref.png
 /model-ref.png
+
+# Private Cloudflare R2 sync, restore and connection-test state (never archived).
+.cloudflare-r2/

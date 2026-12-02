@@ -43,9 +43,11 @@ pub fn server_logs(state: State<'_, AppState>, limit: Option<usize>) -> Vec<LogL
     state.sidecar.logs().lines(limit)
 }
 
+/// `section` (optional, from an allowlist): "cloud-backup" opens Settings ›
+/// Cloud backup › Cloudflare R2 in the web UI.
 #[tauri::command]
-pub async fn open_wardrobe(app: AppHandle) -> Result<(), String> {
-    run_on_main(&app, windows::open_wardrobe).await
+pub async fn open_wardrobe(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    run_on_main(&app, move |handle| windows::open_wardrobe_section(handle, section.as_deref())).await
 }
 
 #[tauri::command]
@@ -59,6 +61,10 @@ pub struct ConfigView {
     pub drive_redirect_uri: String,
     /// `http://localhost:<port>/api/google-drive/oauth/callback` for the current port.
     pub default_drive_redirect_uri: String,
+    /// The Cloudflare R2 S3 endpoint the server uses: the
+    /// `CLOUDFLARE_R2_ENDPOINT` override, or the one derived from the account
+    /// ID and jurisdiction; `None` without a valid account ID.
+    pub r2_endpoint: Option<String>,
     /// What is stored in `config.json` (`None` paths mean the defaults).
     pub config: DesktopConfig,
     /// The data and cache directories the server uses with this config.
@@ -75,6 +81,7 @@ fn config_view(state: &AppState) -> ConfigView {
     ConfigView {
         drive_redirect_uri: config.effective_drive_redirect_uri(),
         default_drive_redirect_uri: crate::config::default_drive_redirect_uri(config.port),
+        r2_endpoint: config.effective_r2_endpoint(),
         data_dir: config.effective_data_dir(&state.dirs),
         cache_dir: config.effective_cache_dir(&state.dirs),
         default_data_dir: state.dirs.default_data_dir(),
@@ -161,6 +168,138 @@ pub async fn secret_set(app: AppHandle, name: String, value: String) -> Result<(
 pub async fn secret_delete(app: AppHandle, name: String) -> Result<(), String> {
     secrets::delete(app.state::<AppState>().secrets.as_ref(), &name)?;
     restart_server(app).await.map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare R2 (docs/cloudflare-r2-settings-ui-plan.md, R2-S5)
+// ---------------------------------------------------------------------------
+
+/// Stores the R2 credential pair (Access Key ID and Secret Access Key) in the
+/// keychain and restarts the server once. Both are validated first; if the
+/// second write fails the first is put back, so the pair is never mixed.
+/// Returns nothing: the values never come back.
+#[tauri::command]
+pub async fn r2_set_credentials(
+    app: AppHandle,
+    access_key_id: String,
+    secret_access_key: String,
+) -> Result<(), String> {
+    secrets::set_r2_credentials(
+        app.state::<AppState>().secrets.as_ref(),
+        &access_key_id,
+        &secret_access_key,
+    )?;
+    restart_server(app).await.map(|_| ())
+}
+
+/// Removes both halves of the R2 credential pair and restarts the server.
+#[tauri::command]
+pub async fn r2_clear_credentials(app: AppHandle) -> Result<(), String> {
+    secrets::clear_r2_credentials(app.state::<AppState>().secrets.as_ref())?;
+    restart_server(app).await.map(|_| ())
+}
+
+const R2_STATUS_PATH: &str = "/api/cloudflare-r2/status";
+const R2_VERIFY_PATH: &str = "/api/cloudflare-r2/verify";
+/// The server gives the whole test 30 s; a little more for the answer.
+const R2_VERIFY_TIMEOUT: Duration = Duration::from_secs(40);
+const R2_STATUS_FIELDS: [&str; 12] = [
+    "configured",
+    "state",
+    "missing",
+    "invalid",
+    "managed",
+    "target",
+    "verification",
+    "backup",
+    "restore",
+    "maintenance",
+    "archiveGeneration",
+    "error",
+];
+
+/// Only the known fields of a JSON object, so nothing unexpected reaches the panel.
+fn pick_fields(value: serde_json::Value, fields: &[&str]) -> Option<serde_json::Value> {
+    let serde_json::Value::Object(map) = value else {
+        return None;
+    };
+    Some(serde_json::Value::Object(
+        map.into_iter()
+            .filter(|(key, _)| fields.contains(&key.as_str()))
+            .collect(),
+    ))
+}
+
+/// `{ code, message, retryable }` of a server error body, nothing else.
+fn safe_error(value: &serde_json::Value) -> Option<serde_json::Value> {
+    pick_fields(
+        value.get("error")?.clone(),
+        &["code", "message", "retryable"],
+    )
+}
+
+/// The status envelope from a `GET /api/cloudflare-r2/status` answer.
+pub fn parse_r2_status(status: u16, body: &str) -> Option<serde_json::Value> {
+    if status != 200 {
+        return None;
+    }
+    pick_fields(serde_json::from_str(body.trim()).ok()?, &R2_STATUS_FIELDS)
+}
+
+/// `{ verification }` or `{ error: { code, message, retryable } }` from a
+/// `POST /api/cloudflare-r2/verify` answer; `Err` when it is neither.
+pub fn parse_r2_verify(status: u16, body: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_str(body.trim())
+        .map_err(|_| format!("The server answered the connection test with HTTP {status}."))?;
+    if let Some(error) = safe_error(&value) {
+        return Ok(serde_json::json!({ "error": error }));
+    }
+    match value.get("verification") {
+        Some(verification) if status == 200 => {
+            Ok(serde_json::json!({ "verification": verification }))
+        }
+        _ => Err(format!(
+            "The server answered the connection test with HTTP {status}."
+        )),
+    }
+}
+
+/// The R2 status envelope of the running server (`GET
+/// /api/cloudflare-r2/status`), or `None` when the server is not running or
+/// does not answer.
+#[tauri::command]
+pub async fn r2_status(app: AppHandle) -> Option<serde_json::Value> {
+    let port = app.state::<AppState>().sidecar.state().running_port()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (status, body) =
+            sidecar::local_json_request(port, R2_STATUS_PATH, None, Duration::from_secs(3))?;
+        parse_r2_status(status, &body)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Runs the server's connection test on the saved configuration (`POST
+/// /api/cloudflare-r2/verify`). The keychain values never leave the server:
+/// the request has an empty body. `Ok` carries `{ verification }` or the
+/// server's `{ error }`; `Err` is a transport problem.
+#[tauri::command]
+pub async fn r2_verify(app: AppHandle) -> Result<serde_json::Value, String> {
+    let port = app
+        .state::<AppState>()
+        .sidecar
+        .state()
+        .running_port()
+        .ok_or_else(|| "Start the server to test the connection.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (status, body) =
+            sidecar::local_json_request(port, R2_VERIFY_PATH, Some("{}"), R2_VERIFY_TIMEOUT)
+                .ok_or_else(|| "The server did not answer the connection test.".to_string())?;
+        parse_r2_verify(status, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,12 +443,13 @@ pub fn reveal_location(app: AppHandle, location: String) -> Result<(), String> {
 }
 
 /// Opens a fixed help page in the default browser: `google-drive`,
-/// `releases`, `remote-access`, `tailscale-download` or `tailscale-dns`
+/// `cloudflare-r2`, `releases`, `remote-access`, `tailscale-download` or `tailscale-dns`
 /// (the admin console page with MagicDNS and HTTPS Certificates).
 #[tauri::command]
 pub fn open_help(app: AppHandle, topic: String) -> Result<(), String> {
     let url = match topic.as_str() {
         "google-drive" => format!("{REPO_URL}/blob/main/docs/google-drive-operations.md"),
+        "cloudflare-r2" => format!("{REPO_URL}/blob/main/docs/cloudflare-r2-operations.md"),
         "releases" => format!("{REPO_URL}/releases"),
         "remote-access" => format!("{REPO_URL}/blob/main/docs/tailscale-remote-access.md"),
         "tailscale-download" => tailscale::DOWNLOAD_URL.to_string(),
@@ -454,4 +594,39 @@ pub async fn tailscale_health(
         tailscale::probe_remote_health(&url, config.port, timeout, tailscale::HEALTH_INTERVAL)
             .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_status_keeps_only_the_envelope() {
+        let body = r#"{"configured":true,"state":"connected","target":{"bucket":"b"},"verification":{"ok":true},"backup":null,"secret":"nope"}"#;
+        let status = parse_r2_status(200, body).unwrap();
+        assert_eq!(status["state"], "connected");
+        assert!(status.get("secret").is_none());
+        assert!(parse_r2_status(500, body).is_none());
+        assert!(parse_r2_status(200, "not json").is_none());
+        assert!(parse_r2_status(200, "[1]").is_none());
+    }
+
+    #[test]
+    fn r2_verify_answers() {
+        let ok = parse_r2_verify(
+            200,
+            r#"{"verification":{"ok":true,"capabilities":{"list":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok["verification"]["ok"], true);
+        let failed = parse_r2_verify(
+            409,
+            r#"{"error":{"code":"archive_maintenance","message":"m","retryable":true,"stack":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(failed["error"]["code"], "archive_maintenance");
+        assert!(failed["error"].get("stack").is_none());
+        assert!(parse_r2_verify(502, "<html>").is_err());
+        assert!(parse_r2_verify(500, r#"{"verification":{"ok":true}}"#).is_err());
+    }
 }

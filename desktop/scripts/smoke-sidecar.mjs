@@ -39,7 +39,7 @@ const EXIT_TIMEOUT_MS = 15_000;
 // base URLs, Drive values, WARDROBE_* locations, NODE_OPTIONS/ENV/PATH).
 // Case-insensitive everywhere here; the shell is case-sensitive off Windows,
 // which only matters for names no real setup uses.
-const STRIPPED_ENV_KEY = /^(?:(?:OPENAI|OPENROUTER|GEMINI|MINIMAX|GOOGLE_DRIVE|WARDROBE)_.*|AI_PROVIDER|NODE_OPTIONS|NODE_ENV|NODE_PATH)$/i;
+const STRIPPED_ENV_KEY = /^(?:(?:OPENAI|OPENROUTER|GEMINI|MINIMAX|GOOGLE_DRIVE|CLOUDFLARE_R2|WARDROBE)_.*|AI_PROVIDER|NODE_OPTIONS|NODE_ENV|NODE_PATH)$/i;
 
 export function isStrippedEnvKey(key) {
   return STRIPPED_ENV_KEY.test(key);

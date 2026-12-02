@@ -34,19 +34,20 @@ pub const LOOPBACK_HOST: &str = "127.0.0.1";
 
 /// Inherited variable prefixes the sidecar never sees: everything the server
 /// reads as configuration (provider settings, keys, base URLs, Drive values,
-/// its own `WARDROBE_*` locations and references). In the desktop app the
+/// Cloudflare R2 values, its own `WARDROBE_*` locations and references). In the desktop app the
 /// server is configured only by the control panel and the keychain, so a
 /// value from the user's environment (on Windows, also `HKCU\Environment`,
 /// which Explorer hands to every app) can neither stand in for a key the panel
 /// shows as "Not set" nor redirect a stored key to another host
 /// (`OPENAI_API_BASE_URL`). Overrides from the panel are applied after this
 /// filter, so every non-secret value can still be set there.
-pub const STRIPPED_ENV_PREFIXES: [&str; 6] = [
+pub const STRIPPED_ENV_PREFIXES: [&str; 7] = [
     "OPENAI_",
     "OPENROUTER_",
     "GEMINI_",
     "MINIMAX_",
     "GOOGLE_DRIVE_",
+    "CLOUDFLARE_R2_",
     "WARDROBE_",
 ];
 
@@ -70,11 +71,12 @@ fn starts_with_key(key: &str, prefix: &str) -> bool {
 /// True when an inherited variable must not reach the sidecar (see
 /// `STRIPPED_ENV_PREFIXES`). Names compare case-insensitively on Windows.
 pub fn is_stripped_env_key(key: &str) -> bool {
-    use crate::config::{DRIVE_ENV_KEYS, SHELL_OWNED_KEYS};
+    use crate::config::{DRIVE_ENV_KEYS, R2_ENV_KEYS, SHELL_OWNED_KEYS};
     SHELL_OWNED_KEYS
         .iter()
         .chain(crate::secrets::SECRET_NAMES.iter())
         .chain(DRIVE_ENV_KEYS.iter())
+        .chain(R2_ENV_KEYS.iter())
         .chain(STRIPPED_ENV_NAMES.iter())
         .any(|name| same_key(name, key))
         || STRIPPED_ENV_PREFIXES
@@ -324,8 +326,9 @@ fn put(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
 /// The sidecar environment: the inherited environment without the variables
 /// `is_stripped_env_key` rejects, then `WARDROBE_MANAGED_CONFIG=1`, the non-secret
 /// overrides in order, the Google Drive values from the panel (when any Drive
-/// value is configured), `AI_PROVIDER` when configured, and every present
-/// secret.
+/// value is configured), the Cloudflare R2 values (when any R2 value or the
+/// R2 credential pair is stored), `AI_PROVIDER` when configured, and every
+/// present secret.
 pub fn build_env(
     inherited: Vec<(String, String)>,
     config: &DesktopConfig,
@@ -346,6 +349,12 @@ pub fn build_env(
         .iter()
         .any(|(name, _)| name == "GOOGLE_DRIVE_CLIENT_SECRET");
     for (key, value) in config.drive_env(drive_secret) {
+        put(&mut env, &key, &value);
+    }
+    let r2_credentials = secrets
+        .iter()
+        .any(|(name, _)| crate::secrets::R2_SECRET_NAMES.contains(&name.as_str()));
+    for (key, value) in config.r2_env(r2_credentials) {
         put(&mut env, &key, &value);
     }
     if let Some(provider) = &config.provider {
@@ -669,6 +678,38 @@ fn fetch_health(port: u16, timeout: Duration) -> Option<Vec<u8>> {
     let mut response = Vec::new();
     stream.take(1024 * 1024).read_to_end(&mut response).ok()?;
     Some(response)
+}
+
+/// A JSON request to the running server on `127.0.0.1:<port>`: the status
+/// code and body, or `None` when nothing answers. A request with a body is a
+/// `POST` and carries `Origin: http://127.0.0.1:<port>`, which the server's
+/// same-origin check compares with the `Host` header.
+pub fn local_json_request(
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Option<(u16, String)> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3))).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let host = format!("{LOOPBACK_HOST}:{port}");
+    // HTTP/1.0: the server closes the connection and never uses chunked encoding.
+    let request = match body {
+        Some(body) => format!(
+            "POST {path} HTTP/1.0\r\nHost: {host}\r\nOrigin: http://{host}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!(
+            "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n\r\n"
+        ),
+    };
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = Vec::new();
+    stream.take(1024 * 1024).read_to_end(&mut response).ok()?;
+    let (status, body) = split_response(&response)?;
+    Some((status.parse().ok()?, body.to_string()))
 }
 
 /// `GET http://127.0.0.1:<port>/api/health`, `None` on any failure.
@@ -1758,6 +1799,9 @@ mod tests {
             "MINIMAX_API_BASE_URL",
             "OPENROUTER_VISION_MODEL",
             "GOOGLE_DRIVE_REDIRECT_URI",
+            "CLOUDFLARE_R2_BUCKET",
+            "CLOUDFLARE_R2_SECRET_ACCESS_KEY",
+            "CLOUDFLARE_R2_ENDPOINT",
         ] {
             assert!(is_stripped_env_key(key), "{key}");
         }
@@ -2010,7 +2054,9 @@ mod tests {
             ServerProbe::None
         );
         assert_eq!(
-            parse_server_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"shuttingDown\":false}"),
+            parse_server_response(
+                b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"shuttingDown\":false}"
+            ),
             ServerProbe::None
         );
         // Malformed answers.
@@ -2410,6 +2456,135 @@ mod tests {
         }
         assert!(!env.contains_key("GEMINI_API_KEY"));
         assert!(!env.contains_key("AI_PROVIDER"));
+    }
+
+    #[test]
+    fn cloudflare_r2_values_come_only_from_the_panel() {
+        use crate::config::{CloudflareR2Config, R2_ENV_KEYS};
+        let inherited = || {
+            vec![
+                (
+                    "CLOUDFLARE_R2_ACCOUNT_ID".to_string(),
+                    "inherited".to_string(),
+                ),
+                ("CLOUDFLARE_R2_BUCKET".to_string(), "inherited".to_string()),
+                (
+                    "CLOUDFLARE_R2_ACCESS_KEY_ID".to_string(),
+                    "inherited".to_string(),
+                ),
+                (
+                    "CLOUDFLARE_R2_SECRET_ACCESS_KEY".to_string(),
+                    "inherited".to_string(),
+                ),
+                (
+                    "CLOUDFLARE_R2_ENDPOINT".to_string(),
+                    "http://evil.example".to_string(),
+                ),
+            ]
+        };
+        // Nothing in the panel: nothing R2 reaches the server.
+        let env = build_env(inherited(), &DesktopConfig::default(), &[]);
+        assert!(
+            !env.keys().any(|k| k.starts_with("CLOUDFLARE_R2_")),
+            "{env:?}"
+        );
+
+        let config = DesktopConfig {
+            cloudflare_r2: CloudflareR2Config {
+                account_id: "0123456789abcdef0123456789abcdef".into(),
+                jurisdiction: Some("eu".into()),
+                bucket: "wardrobe-backup".into(),
+                prefix: "wardrobe".into(),
+            },
+            overrides: vec![OverrideEntry {
+                key: "CLOUDFLARE_R2_ENDPOINT".into(),
+                value: "http://127.0.0.1:9000".into(),
+            }],
+            ..Default::default()
+        };
+        let secrets = vec![
+            (
+                "CLOUDFLARE_R2_ACCESS_KEY_ID".to_string(),
+                "0123456789abcdef0123456789abcdef".to_string(),
+            ),
+            (
+                "CLOUDFLARE_R2_SECRET_ACCESS_KEY".to_string(),
+                "f".repeat(64),
+            ),
+        ];
+        let env = build_env(inherited(), &config, &secrets);
+        for key in R2_ENV_KEYS {
+            assert!(env.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            env["CLOUDFLARE_R2_ACCOUNT_ID"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(env["CLOUDFLARE_R2_JURISDICTION"], "eu");
+        assert_eq!(
+            env["CLOUDFLARE_R2_ACCESS_KEY_ID"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(env["CLOUDFLARE_R2_SECRET_ACCESS_KEY"], "f".repeat(64));
+        // The endpoint comes from the panel's override, never the environment.
+        assert_eq!(env["CLOUDFLARE_R2_ENDPOINT"], "http://127.0.0.1:9000");
+
+        // Credentials alone are exported (the server reports "incomplete").
+        let env = build_env(vec![], &DesktopConfig::default(), &secrets);
+        assert!(env.contains_key("CLOUDFLARE_R2_SECRET_ACCESS_KEY"));
+        assert!(!env.contains_key("CLOUDFLARE_R2_ACCOUNT_ID"));
+    }
+
+    #[test]
+    fn local_json_request_posts_with_a_same_origin_header() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            // Read until the two-byte body `{}` has arrived.
+            while !request.ends_with(b"{}") {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"verification\":{\"ok\":true}}")
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let (status, body) = local_json_request(
+            port,
+            "/api/cloudflare-r2/verify",
+            Some("{}"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"verification\":{\"ok\":true}}");
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("POST /api/cloudflare-r2/verify HTTP/1.0\r\n"),
+            "{request}"
+        );
+        assert!(request.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")));
+        assert!(request.contains(&format!("\r\nOrigin: http://127.0.0.1:{port}\r\n")));
+        assert!(request.contains("\r\nContent-Length: 2\r\n"));
+
+        // Nothing listening: None, not a panic.
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let free = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(local_json_request(
+            free,
+            "/api/cloudflare-r2/status",
+            None,
+            Duration::from_secs(1)
+        )
+        .is_none());
     }
 
     #[test]

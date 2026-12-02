@@ -14,7 +14,7 @@ export default defineConfig(({ mode }) => {
       fs: {
         // Keep Vite's built-in sensitive-file patterns and also deny the
         // private OAuth control directory, including custom nested data roots.
-        deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.google-drive/**"],
+        deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.google-drive/**", "**/.cloudflare-r2/**"],
       },
       // The runtime cache (WARDROBE_CACHE_DIR, default .cache/) holds the
       // ~470 MB background-removal model and the drape portrait: nothing in it

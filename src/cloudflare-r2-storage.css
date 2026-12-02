@@ -1,0 +1,120 @@
+/* Settings › Cloud backup › Cloudflare R2. Builds on google-drive-storage.css
+   (drive-settings, drive-alert, drive-hint, buttons); only R2's own pieces here. */
+
+.r2-settings h2 { margin: 0; font-size: 17px; }
+.r2-settings h3 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 14px; }
+.r2-settings code { font-size: 11.5px; overflow-wrap: anywhere; }
+
+.r2-badge { flex: none; padding: 3px 9px; border: 1px solid var(--line); border-radius: var(--r-full); color: var(--muted); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.r2-badge.is-ok { border-color: color-mix(in srgb, var(--accent) 40%, transparent); color: var(--accent); }
+.r2-badge.is-warn { border-color: color-mix(in srgb, var(--ink-soft) 35%, transparent); color: var(--ink-soft); }
+.r2-badge.is-error { border-color: color-mix(in srgb, var(--error) 40%, transparent); color: var(--error); }
+.r2-badge.is-busy { color: var(--ink); }
+
+.r2-form { display: grid; gap: 16px; }
+.r2-card { display: grid; gap: 14px; padding: 15px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--paper-raised); }
+
+.r2-field { display: grid; gap: 6px; }
+.r2-field label,
+.r2-jurisdiction legend,
+.r2-endpoint > span:first-child { color: var(--muted); font-size: 11px; }
+.r2-field input { width: 100%; box-sizing: border-box; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: transparent; color: var(--ink); font: inherit; font-size: 14px; }
+.r2-field input:focus { outline: 1px solid var(--ink); outline-offset: 1px; }
+.r2-field input[readonly] { background: var(--wash-1); color: var(--ink-soft); }
+.r2-field input[aria-invalid="true"] { border-color: var(--error); }
+.r2-field__error { margin: 0; color: var(--error); font-size: 12px; line-height: 1.45; }
+.r2-field__warning { margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.45; }
+
+.r2-jurisdiction { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; padding: 0; border: 0; }
+.r2-jurisdiction legend { width: 100%; margin-bottom: 6px; padding: 0; }
+.r2-jurisdiction label { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--r-full); font-size: 13px; cursor: pointer; }
+.r2-jurisdiction label.is-selected { border-color: var(--ink); }
+.r2-jurisdiction input { margin: 0; accent-color: var(--ink); }
+.r2-jurisdiction .drive-hint { width: 100%; }
+.r2-jurisdiction:disabled label { cursor: default; opacity: .7; }
+
+.r2-endpoint { display: grid; gap: 4px; }
+.r2-endpoint code { color: var(--ink-soft); }
+
+.r2-credentials { margin: 0; color: var(--ink-soft); font-size: 13px; }
+.r2-actions { flex-wrap: wrap; }
+
+.r2-verification { display: grid; gap: 6px; }
+.r2-verification p { display: flex; align-items: center; gap: 7px; margin: 0; }
+.r2-verification__action { margin: 0; color: var(--ink-soft); font-size: 12.5px; }
+.r2-verification .drive-retry { justify-self: start; }
+.r2-capabilities { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 12px; }
+.r2-capabilities li.is-ok { color: var(--ink-soft); }
+
+.r2-backup-slot { display: grid; gap: 10px; padding-top: 19px; border-top: 1px solid var(--line); }
+.r2-mode { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; padding: 0; border: 0; font-size: 13px; color: var(--muted); }
+.r2-mode label { display: inline-flex; align-items: center; gap: 7px; }
+.r2-backup-slot > .secondary-button { justify-self: start; }
+.r2-progress:empty { display: none; }
+
+/* Provider picker at the top of the Cloud backup tab. */
+.archive-providers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0 0 20px; padding: 0; border: 0; }
+.archive-provider { display: grid; gap: 4px; justify-items: start; min-width: 0; padding: 11px 13px; border: 1px solid var(--line); border-radius: var(--r-md); background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.archive-provider strong { font-size: 13.5px; }
+.archive-provider.is-selected { border-color: var(--ink); background: var(--paper-raised); }
+.archive-provider:focus-visible { outline: 2px solid var(--accent-warm); outline-offset: 2px; }
+.archive-provider__active { color: var(--accent); font-size: 11.5px; font-weight: 600; }
+
+@media (hover: hover) and (pointer: fine) {
+  .archive-provider:hover:not(.is-selected) { border-color: var(--ink-soft); }
+}
+
+@media (max-width: 420px) {
+  .archive-providers { grid-template-columns: 1fr; }
+}
+
+/* Backup and restore (docs/cloudflare-r2-feature-05.md). */
+.r2-backup-slot .drive-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.r2-backup-slot .drive-alert,
+.r2-backup-slot .drive-success { display: grid; gap: 8px; }
+.r2-backup-slot .drive-alert p,
+.r2-backup-slot .drive-success p { margin: 0; }
+.r2-backup-slot .drive-alert > button,
+.r2-backup-slot .drive-success > button { justify-self: start; }
+
+.r2-transfer { display: grid; gap: 6px; min-width: 0; }
+.r2-transfer progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.r2-transfer__line { margin: 0; color: var(--ink-soft); font-size: 12.5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.r2-preview { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--ink); border-radius: var(--r-md); background: var(--paper-raised); }
+.r2-preview:focus { outline: none; }
+.r2-preview p { margin: 0; font-size: 13px; line-height: 1.5; }
+.r2-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.r2-compare > div { display: grid; gap: 3px; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.r2-compare span { color: var(--muted); font-size: 11px; }
+.r2-confirm-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45; }
+.r2-confirm-check input { margin-top: 2px; accent-color: var(--ink); }
+
+.r2-migration { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); border-radius: var(--r-md); }
+.r2-migration ol { display: grid; gap: 4px; margin: 0; padding-left: 18px; color: var(--ink-soft); font-size: 12.5px; line-height: 1.45; }
+.r2-replaces-drive { display: grid; gap: 8px; }
+.r2-replaces-drive p { margin: 0; }
+.r2-replaces-drive button { justify-self: start; }
+
+.link-button { padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* Below Drive's notice when both show. */
+.r2-offline-notice { top: 64px; }
+
+.r2-activity-chip {
+  position: fixed; z-index: 40; right: 16px; bottom: 16px; display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border: 1px solid var(--line); border-radius: var(--r-full); background: var(--paper-raised);
+  color: var(--ink); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: var(--shadow-md); cursor: pointer;
+}
+.r2-activity-chip:focus-visible { outline: 2px solid var(--accent-warm); outline-offset: 2px; }
+
+.onboarding-r2-restore { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+
+@media (max-width: 860px) {
+  .r2-offline-notice { top: 56px; }
+}
+
+@media (max-width: 430px) {
+  .r2-compare { grid-template-columns: 1fr; }
+  .r2-activity-chip { right: 12px; bottom: 12px; }
+}

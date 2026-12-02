@@ -1,4 +1,5 @@
-//! API keys and the Google Drive client secret.
+//! API keys, the Google Drive client secret and the Cloudflare R2 credential
+//! pair.
 //!
 //! The app stores them in the OS keychain (macOS Keychain, Windows Credential
 //! Manager) through `KeyringSecretStore`: one entry per name, under the
@@ -13,14 +14,22 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 /// Every secret the desktop app manages, in display order.
-pub const SECRET_NAMES: [&str; 6] = [
+pub const SECRET_NAMES: [&str; 8] = [
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "GEMINI_API_KEY_TEST",
     "GEMINI_API_KEY_PROD",
     "MINIMAX_API_KEY",
     "GOOGLE_DRIVE_CLIENT_SECRET",
+    R2_ACCESS_KEY_ID,
+    R2_SECRET_ACCESS_KEY,
 ];
+
+pub const R2_ACCESS_KEY_ID: &str = "CLOUDFLARE_R2_ACCESS_KEY_ID";
+pub const R2_SECRET_ACCESS_KEY: &str = "CLOUDFLARE_R2_SECRET_ACCESS_KEY";
+/// The credential pair of one R2 API token: written, replaced and removed
+/// together (`set_r2_credentials`, `clear_r2_credentials`).
+pub const R2_SECRET_NAMES: [&str; 2] = [R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY];
 
 /// The secrets that let the server reach an AI provider.
 pub const PROVIDER_KEY_NAMES: [&str; 5] = [
@@ -69,11 +78,14 @@ pub struct SecretStatus {
 
 /// Keychain service of every entry. On macOS the bundle identifier is part of
 /// it, so the entries are scoped to this app in Keychain Access. It must never
-/// change: a reinstall or an update finds the keys again through it.
-pub const KEYRING_SERVICE: &str = if cfg!(target_os = "macos") {
-    "wardrobe (app.wardrobe.desktop)"
-} else {
-    "wardrobe"
+/// change: a reinstall or an update finds the keys again through it. The
+/// testing build (`dev-channel`) has its own, so it never reads or overwrites
+/// production's keys.
+pub const KEYRING_SERVICE: &str = match (cfg!(feature = "dev-channel"), cfg!(target_os = "macos")) {
+    (false, true) => "wardrobe (app.wardrobe.desktop)",
+    (false, false) => "wardrobe",
+    (true, true) => "wardrobe (app.wardrobe.desktop.dev)",
+    (true, false) => "wardrobe-dev",
 };
 
 /// `WARDROBE_DESKTOP_SECRETS=memory` keeps secrets in memory for the session
@@ -225,6 +237,51 @@ pub fn set(store: &dyn SecretStore, name: &str, value: &str) -> Result<(), Strin
 pub fn delete(store: &dyn SecretStore, name: &str) -> Result<(), String> {
     validate_name(name)?;
     store.delete(name)
+}
+
+/// Validates and stores both halves of an R2 API token. The previous Access
+/// Key ID is read first; if the secret cannot be written, it is put back (or
+/// removed when there was none), so the keychain never holds a mixed pair.
+/// A failed read of the previous value aborts before anything is written.
+pub fn set_r2_credentials(
+    store: &dyn SecretStore,
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> Result<(), String> {
+    use crate::config::{normalize_r2_field, validate_r2_field};
+    let id = normalize_r2_field("accessKeyId", access_key_id);
+    let secret = normalize_r2_field("secretAccessKey", secret_access_key);
+    validate_r2_field("accessKeyId", &id)?;
+    validate_r2_field("secretAccessKey", &secret)?;
+    let previous_id = store.get(R2_ACCESS_KEY_ID)?;
+    store.set(R2_ACCESS_KEY_ID, &id)?;
+    if let Err(error) = store.set(R2_SECRET_ACCESS_KEY, &secret) {
+        let restored = match previous_id {
+            Some(previous) => store.set(R2_ACCESS_KEY_ID, &previous),
+            None => store.delete(R2_ACCESS_KEY_ID),
+        };
+        return Err(match restored {
+            Ok(()) => error,
+            Err(again) => {
+                format!("{error}; putting the previous Access Key ID back also failed: {again}")
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Removes both halves of the R2 credential pair. Both deletions are tried;
+/// the errors, if any, come back together.
+pub fn clear_r2_credentials(store: &dyn SecretStore) -> Result<(), String> {
+    let errors: Vec<String> = R2_SECRET_NAMES
+        .iter()
+        .filter_map(|name| store.delete(name).err().map(|e| format!("{name}: {e}")))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 pub fn status(store: &dyn SecretStore) -> BTreeMap<String, SecretStatus> {
@@ -425,6 +482,109 @@ mod tests {
             &[("OPENAI_API_KEY".into(), "  ".into())],
             None
         ));
+    }
+
+    const R2_ID: &str = "0123456789abcdef0123456789abcdef";
+    const R2_SECRET: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn r2_credentials_follow_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../shared/fixtures/cloudflare-r2-validation.json"
+        ))
+        .unwrap();
+        for case in fixture["fields"].as_array().unwrap() {
+            let field = case["field"].as_str().unwrap();
+            let input = case["input"].as_str().unwrap();
+            let valid = case["valid"].as_bool().unwrap();
+            let store = MemorySecretStore::default();
+            let result = match field {
+                "accessKeyId" => set_r2_credentials(&store, input, R2_SECRET),
+                "secretAccessKey" => set_r2_credentials(&store, R2_ID, input),
+                _ => continue,
+            };
+            assert_eq!(result.is_ok(), valid, "{field} {input:?}: {result:?}");
+            if !valid {
+                assert!(present(&store).is_empty(), "nothing written for {input:?}");
+            }
+        }
+        // The hint never shows more than four characters of either half.
+        for case in fixture["hints"].as_array().unwrap() {
+            assert_eq!(
+                hint(case["input"].as_str().unwrap()),
+                case["hint"].as_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn r2_credentials_are_set_and_cleared_as_a_pair() {
+        let store = mock_keyring();
+        set_r2_credentials(&store, &format!(" {R2_ID} "), R2_SECRET).unwrap();
+        let all = status(&store);
+        assert_eq!(all[R2_ACCESS_KEY_ID].hint.as_deref(), Some("…cdef"));
+        assert_eq!(all[R2_SECRET_ACCESS_KEY].hint.as_deref(), Some("…3210"));
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(!json.contains(R2_ID) && !json.contains(R2_SECRET), "{json}");
+        assert!(
+            !has_provider_key(&present(&store), None),
+            "R2 is not an AI provider key"
+        );
+        clear_r2_credentials(&store).unwrap();
+        assert!(R2_SECRET_NAMES
+            .iter()
+            .all(|name| !status(&store)[*name].present));
+        // Clearing again is not an error.
+        clear_r2_credentials(&store).unwrap();
+        // The pair is never accepted through the single-secret path either
+        // with a bad value.
+        assert!(set(&store, R2_SECRET_ACCESS_KEY, "a\nb").is_err());
+    }
+
+    /// A store whose writes to one name fail.
+    struct FailingSet {
+        inner: MemorySecretStore,
+        fail: &'static str,
+    }
+
+    impl SecretStore for FailingSet {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), String> {
+            if name == self.fail {
+                return Err("keychain: write refused".into());
+            }
+            self.inner.set(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            self.inner.delete(name)
+        }
+    }
+
+    #[test]
+    fn a_failed_secret_write_restores_the_previous_access_key_id() {
+        let store = FailingSet {
+            inner: MemorySecretStore::default(),
+            fail: R2_SECRET_ACCESS_KEY,
+        };
+        // No previous pair: the new ID is removed again.
+        let error = set_r2_credentials(&store, R2_ID, R2_SECRET).unwrap_err();
+        assert!(error.contains("write refused"));
+        assert!(
+            present(&store).is_empty(),
+            "no lone Access Key ID left behind"
+        );
+        // A previous ID comes back.
+        store
+            .inner
+            .set(R2_ACCESS_KEY_ID, "previous-access-key-id")
+            .unwrap();
+        set_r2_credentials(&store, R2_ID, R2_SECRET).unwrap_err();
+        assert_eq!(
+            store.inner.get(R2_ACCESS_KEY_ID).unwrap().as_deref(),
+            Some("previous-access-key-id")
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { createHash, randomBytes as nodeRandomBytes, randomUUID } from "node:cry
 import { chmod, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { createBoundedDriveClient } from "./google-drive-client.mjs";
-import { hasGoogleDrivePrivatePathComponent } from "./google-drive-private-path.mjs";
+import { hasPrivateControlPathComponent as hasGoogleDrivePrivatePathComponent } from "./google-drive-private-path.mjs";
 
 const GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";

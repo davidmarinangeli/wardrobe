@@ -848,7 +848,7 @@ pub fn run() {
 
             let auto_check = updates::auto_check_enabled(
                 std::env::var(updates::AUTO_CHECK_ENV).ok().as_deref(),
-                !cfg!(debug_assertions),
+                !cfg!(debug_assertions) && !cfg!(feature = "dev-channel"),
             );
             let mut update_core = UpdateCore::new(
                 app.package_info().version.to_string(),
@@ -912,6 +912,10 @@ pub fn run() {
             commands::secret_status,
             commands::secret_set,
             commands::secret_delete,
+            commands::r2_set_credentials,
+            commands::r2_clear_credentials,
+            commands::r2_status,
+            commands::r2_verify,
             commands::app_info,
             commands::server_health,
             commands::data_import,

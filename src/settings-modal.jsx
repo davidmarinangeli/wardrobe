@@ -1,5 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ViewerPanel } from "./components/ViewerPanel.jsx";
+import { CloudflareR2ActivityChip, CloudflareR2BackupSlot, CloudflareR2OfflineNotice, CloudflareR2Settings, R2Badge, useCloudflareR2Storage } from "./cloudflare-r2-storage.jsx";
+import { readR2Resume } from "./cloudflare-r2-storage.js";
 import { ArchiveSettings, GoogleDriveOfflineNotice, useGoogleDriveStorage } from "./google-drive-storage.jsx";
 import { AiSettings, useSetupProviders } from "./onboarding.jsx";
 import "./settings-modal.css";
@@ -9,27 +11,75 @@ const TABS = [
   { id: "archive", label: "Cloud backup" },
 ];
 
+/** The Google Drive badge in the provider picker. */
+function driveBadge(status) {
+  if (!status) return { label: "…", tone: "off" };
+  if (!status.configured) return { label: "Non configurato", tone: "off" };
+  if (status.backupEnabled) return { label: "Backup attivo", tone: "ok" };
+  if (status.connected) return { label: "Collegato", tone: "ok" };
+  return { label: "Da collegare", tone: "warn" };
+}
+
+/** The provider shown when nobody picked one: the active, then a configured one, else R2. */
+function defaultProvider(driveStatus, r2Status) {
+  if (driveStatus?.backupEnabled) return "drive";
+  if (r2Status?.backup?.enabled) return "r2";
+  if (driveStatus?.configured) return "drive";
+  return "r2";
+}
+
 /**
- * Settings behind the gear: one modal, an AI tab and an Archive tab. Always
- * mounted, because it owns the Google Drive controller, and that has to keep
- * running while the modal is closed — it drives the offline notice and the
- * archive-maintenance lock the rest of the app waits on.
+ * Settings behind the gear: one modal, an AI tab and a Cloud backup tab.
+ * Always mounted, because it owns the Google Drive and Cloudflare R2
+ * controllers, and those keep running while the modal is closed: Drive's
+ * drives the offline notice and the archive-maintenance lock the rest of the
+ * app waits on.
  *
- * The Archive tab is only usable once the four GOOGLE_DRIVE_* values are in
- * .env (or, with the desktop app, in its control panel). Until then it stays
- * visible but greyed out, and selecting it explains what is missing instead of
- * opening an empty Drive panel.
+ * The Cloud backup tab holds two providers, picked at its top: Google Drive
+ * (configured only in .env or the desktop control panel; until its four
+ * GOOGLE_DRIVE_* values are set its panel explains what is missing) and
+ * Cloudflare R2 (configured right here, or read-only from the desktop app).
+ * Both panels stay mounted while hidden.
  */
-export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadge, onAiSetupChange, onAiModeChange, onArchiveChanged, onMaintenanceChange }) {
-  const { controller, snapshot } = useGoogleDriveStorage({ onArchiveChanged, onMaintenanceChange });
+export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadge, onAiSetupChange, onAiModeChange, onArchiveChanged, onMaintenanceChange, providerRequest = null, onOpenArchive }) {
+  // Maintenance is active when either provider reports it (a Drive or an R2 restore).
+  const [driveMaintenance, setDriveMaintenance] = useState({ active: false, error: null });
+  const onDriveMaintenance = useCallback((active, error) => setDriveMaintenance({ active, error }), []);
+  const { controller, snapshot } = useGoogleDriveStorage({ onArchiveChanged, onMaintenanceChange: onDriveMaintenance });
+  const { controller: r2Controller, snapshot: r2Snapshot } = useCloudflareR2Storage({ onArchiveChanged });
+  const r2Maintenance = r2Snapshot.status?.maintenance || { active: false, error: null };
+  useEffect(() => {
+    onMaintenanceChange?.(driveMaintenance.active || r2Maintenance.active, driveMaintenance.error || r2Maintenance.error || null);
+  }, [driveMaintenance.active, driveMaintenance.error, r2Maintenance.active, r2Maintenance.error, onMaintenanceChange]);
   // Desktop app: the Drive values come from its control panel, not .env.
   const managed = useSetupProviders()?.managed === true;
   const status = snapshot.status;
-  // Unknown until the first status poll answers; don't grey it out in the meantime.
-  const archiveDisabled = Boolean(status && !status.configured);
-  const showArchive = tab === "archive" && !archiveDisabled;
+  // Unknown until the first status poll answers; don't hide the Drive panel in the meantime.
+  const driveUnconfigured = Boolean(status && !status.configured);
+  // A save that restarted Vite comes back on the R2 panel (App reopens the tab).
+  const [pickedProvider, setPickedProvider] = useState(() => (readR2Resume() ? "r2" : null));
+  const provider = pickedProvider ?? defaultProvider(status, r2Snapshot.status);
+
+  // A request from outside (desktop control panel link, activity chip,
+  // onboarding shortcut): pick the provider and optionally open the R2 restore preview.
+  const handledRequest = useRef(null);
+  useEffect(() => {
+    if (!providerRequest || handledRequest.current === providerRequest) return;
+    if (providerRequest.action === "restore-preview" && !r2Snapshot.status) return; // wait for the first status
+    handledRequest.current = providerRequest;
+    if (providerRequest.provider === "r2" || providerRequest.provider === "drive") setPickedProvider(providerRequest.provider);
+    if (providerRequest.action === "restore-preview" && r2Snapshot.status?.configured && !r2Snapshot.preview) void r2Controller.previewRestore();
+  }, [providerRequest, r2Snapshot.status, r2Snapshot.preview, r2Controller]);
+  const showArchive = tab === "archive";
   const closeButtonRef = useRef(null);
   const tabRefs = useRef({});
+  const providerRefs = useRef({});
+
+  // Drive first (it may refuse, or cancel its own preview), then R2.
+  const requestClose = useCallback(async () => {
+    if (!(await controller.requestClose())) return false;
+    return r2Controller.requestClose();
+  }, [controller, r2Controller]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -46,11 +96,19 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation?.();
-      void controller.requestClose().then((allowed) => { if (allowed) onClose(); });
+      void requestClose().then((allowed) => { if (allowed) onClose(); });
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, controller]);
+  }, [open, onClose, requestClose]);
+
+  const onProviderKeyDown = (event) => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    const next = provider === "drive" ? "r2" : "drive";
+    setPickedProvider(next);
+    providerRefs.current[next]?.focus();
+  };
 
   const onTabKeyDown = (event) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -64,11 +122,13 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
   return (
     <>
       <GoogleDriveOfflineNotice status={status} />
+      <CloudflareR2OfflineNotice status={r2Snapshot.status} />
+      {!open && <CloudflareR2ActivityChip status={r2Snapshot.status} onOpen={() => onOpenArchive?.("r2")} />}
       {open && (
         <ViewerPanel
           title="Settings"
           onClose={onClose}
-          onRequestClose={controller.requestClose}
+          onRequestClose={requestClose}
           closeRef={closeButtonRef}
           overlayClassName="onboarding-overlay settings-overlay"
           entryClassName="onboarding-entry settings-entry"
@@ -81,7 +141,6 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
         >
           <div className="settings-tabs" role="tablist" aria-label="Settings sections" onKeyDown={onTabKeyDown}>
             {TABS.map((item) => {
-              const disabled = item.id === "archive" && archiveDisabled;
               const selected = tab === item.id;
               return (
                 <button
@@ -92,11 +151,8 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
                   id={`settings-tab-${item.id}`}
                   aria-controls={`settings-panel-${item.id}`}
                   aria-selected={selected}
-                  // aria-disabled rather than disabled: a greyed tab still has to
-                  // be clickable, or nobody finds out why it is greyed.
-                  aria-disabled={disabled || undefined}
                   tabIndex={selected ? 0 : -1}
-                  className={`settings-tab${selected ? " is-active" : ""}${disabled ? " is-disabled" : ""}`}
+                  className={`settings-tab${selected ? " is-active" : ""}`}
                   onClick={() => onTabChange(item.id)}
                 >
                   {item.label}
@@ -113,28 +169,74 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
 
           {/* Kept mounted while hidden, so switching tabs mid-preview loses nothing. */}
           <div id="settings-panel-archive" role="tabpanel" aria-labelledby="settings-tab-archive" hidden={tab !== "archive"}>
-            {archiveDisabled ? (
-              <div className="settings-archive-off" lang="it">
-                <p className="onboarding-eyebrow">Archive</p>
-                <h3>Google Drive non è configurato</h3>
-                {managed ? (
-                  <p>
-                    L’archivio resta su questo computer. Per tenerne una copia su Google Drive, inserisci Client ID,
-                    Client secret, Redirect URI e Folder ID nelle impostazioni dell’app desktop (icona di Wardrobe nella
-                    barra dei menu o nell’area di notifica › Settings… › Google Drive). Il server si riavvia da solo.
-                  </p>
-                ) : (
-                  <p>
-                    L’archivio resta su questo computer. Per tenerne una copia su Google Drive, imposta{" "}
-                    <code>GOOGLE_DRIVE_CLIENT_ID</code>, <code>GOOGLE_DRIVE_CLIENT_SECRET</code>,{" "}
-                    <code>GOOGLE_DRIVE_REDIRECT_URI</code> e <code>GOOGLE_DRIVE_FOLDER_ID</code> nel file <code>.env</code>,
-                    poi riavvia l’app. I passaggi sono in <code>docs/google-drive-operations.md</code>.
-                  </p>
-                )}
-              </div>
-            ) : (
-              <ArchiveSettings controller={controller} snapshot={snapshot} open={open && showArchive} />
-            )}
+            <div className="archive-providers" role="radiogroup" aria-label="Provider del backup" onKeyDown={onProviderKeyDown} lang="it">
+              {[
+                { id: "drive", label: "Google Drive" },
+                { id: "r2", label: "Cloudflare R2" },
+              ].map((item) => {
+                const selected = provider === item.id;
+                const badge = driveBadge(status);
+                return (
+                  <button
+                    key={item.id}
+                    ref={(element) => { providerRefs.current[item.id] = element; }}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    className={`archive-provider${selected ? " is-selected" : ""}`}
+                    onClick={() => setPickedProvider(item.id)}
+                  >
+                    <strong>{item.label}</strong>
+                    {item.id === "r2"
+                      ? <R2Badge status={r2Snapshot.busy === "verify" ? { state: "verifying" } : r2Snapshot.status} />
+                      : <span className={`r2-badge is-${badge.tone}`}>{badge.label}</span>}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div hidden={provider !== "drive"}>
+              {driveUnconfigured ? (
+                <div className="settings-archive-off" lang="it">
+                  <p className="onboarding-eyebrow">Google Drive</p>
+                  <h3>Google Drive non è configurato</h3>
+                  {managed ? (
+                    <p>
+                      L’archivio resta su questo computer. Per tenerne una copia su Google Drive, inserisci Client ID,
+                      Client secret, Redirect URI e Folder ID nelle impostazioni dell’app desktop (icona di Wardrobe nella
+                      barra dei menu o nell’area di notifica › Settings… › Google Drive). Il server si riavvia da solo.
+                    </p>
+                  ) : (
+                    <p>
+                      L’archivio resta su questo computer. Per tenerne una copia su Google Drive, imposta{" "}
+                      <code>GOOGLE_DRIVE_CLIENT_ID</code>, <code>GOOGLE_DRIVE_CLIENT_SECRET</code>,{" "}
+                      <code>GOOGLE_DRIVE_REDIRECT_URI</code> e <code>GOOGLE_DRIVE_FOLDER_ID</code> nel file <code>.env</code>,
+                      poi riavvia l’app. I passaggi sono in <code>docs/google-drive-operations.md</code>.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <ArchiveSettings
+                  controller={controller}
+                  snapshot={snapshot}
+                  open={open && showArchive && provider === "drive"}
+                  r2BackupEnabled={Boolean(r2Snapshot.status?.backup?.enabled)}
+                  onMigrate={() => setPickedProvider("r2")}
+                />
+              )}
+            </div>
+
+            <div hidden={provider !== "r2"}>
+              <CloudflareR2Settings controller={r2Controller} snapshot={r2Snapshot} open={open && showArchive && provider === "r2"} />
+              <CloudflareR2BackupSlot
+                controller={r2Controller}
+                snapshot={r2Snapshot}
+                driveBackupEnabled={Boolean(status?.backupEnabled)}
+                driveConnected={Boolean(status?.connected)}
+                onOpenDrive={() => setPickedProvider("drive")}
+              />
+            </div>
           </div>
         </ViewerPanel>
       )}

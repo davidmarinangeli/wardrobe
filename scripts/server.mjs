@@ -7,6 +7,7 @@
  *     [--data-dir <dir>] [--cache-dir <dir>] [--dist <dir>]
  *     [--allowed-hosts a.example,.ts.net] [--watch-stdin auto|on|off]
  *   node scripts/server.mjs import-data --from <dir> --to <dataDir> [--replace]
+ *   node scripts/server.mjs r2-export --to <dir>
  *
  * Prints `wardrobe-server listening on http://<host>:<port>` and then `READY`
  * on its own line once it accepts requests. SIGINT, SIGTERM, SIGHUP (and SIGBREAK on
@@ -156,13 +157,22 @@ export async function startServer(options = {}) {
   // There is no Vite here to restart after the setup API writes .env, so the
   // file is parsed again and applied to the shared settings in place (and to
   // process.env too when that is where the settings came from, as under
-  // `npm run start`). Keys removed from the file keep their current values.
+  // `npm run start`). Keys merely missing from the file keep their current values.
   // Empty values are skipped: every setting() reader treats "" as unset, and a
   // .env seeded from .env.example holds many blank keys (OPENAI_API_KEY=,
   // GOOGLE_DRIVE_*=) that must not wipe a value from the real environment.
-  function reloadEnvFile({ content }) {
+  //
+  // `removed` lists keys a settings API deleted from the file on purpose (the
+  // Cloudflare R2 "remove credentials" action): those are dropped from the
+  // settings too, so the removal applies without a restart.
+  function reloadEnvFile({ content, removed = [] }) {
     const values = parseEnvContent(content);
     const applied = [];
+    for (const key of removed) {
+      if (PINNED_ENV_KEYS.includes(key) || Object.prototype.hasOwnProperty.call(values, key)) continue;
+      delete env[key];
+      if (baseEnv === process.env) delete process.env[key];
+    }
     for (const [key, value] of Object.entries(values)) {
       if (PINNED_ENV_KEYS.includes(key) || value === "") continue;
       env[key] = value;
@@ -341,6 +351,7 @@ export async function startServer(options = {}) {
 
 const HELP = `Usage: node scripts/server.mjs [options]
        node scripts/server.mjs import-data --from <dir> --to <dataDir> [--replace]
+       node scripts/server.mjs r2-export --to <dir>
 
   --port <n>             Port to listen on (default ${DEFAULT_PORT}; 0 picks a free port)
   --host <addr>          Address to bind (default ${DEFAULT_HOST})
@@ -356,7 +367,8 @@ const HELP = `Usage: node scripts/server.mjs [options]
 
 Environment: ${MANAGED_CONFIG_ENV}=1 hands AI keys and the provider to the
 Wardrobe desktop app, so the web UI stops writing .env.
-Run "import-data --help" for the data folder import command.
+Run "import-data --help" for the data folder import command and
+"r2-export --help" to copy the Cloudflare R2 backup into a data folder.
 `;
 
 function stdinIsPipe() {
@@ -369,6 +381,7 @@ function stdinIsPipe() {
 export async function main(argv = process.argv.slice(2)) {
   // A subcommand, not a flag, so the server's own flags stay strict.
   if (argv[0] === "import-data") return runImportDataCli(argv.slice(1));
+  if (argv[0] === "r2-export") return (await import("./cloudflare-r2-export.mjs")).runR2ExportCli(argv.slice(1));
   let parsed;
   try {
     parsed = parseArgs({

@@ -60,7 +60,7 @@ async function assertArchiveRoot(dataDir) {
   if (info && !info.isDirectory()) throw new Error("Archive root is not a directory");
 }
 
-async function visitAllowedDirectory(dataDir, relativeDir, entries) {
+async function visitAllowedDirectory(dataDir, relativeDir, entries, digestOf) {
   const dir = path.join(dataDir, relativeDir);
   const info = await assertNoSymlink(dir);
   if (!info) return;
@@ -74,10 +74,10 @@ async function visitAllowedDirectory(dataDir, relativeDir, entries) {
     if (child.isDirectory()) {
       if (!childInfo?.isDirectory()) throw new Error(`Invalid archive directory: ${relativePath}`);
       if (isControlName(child.name)) continue;
-      await visitAllowedDirectory(dataDir, relativePath, entries);
+      await visitAllowedDirectory(dataDir, relativePath, entries, digestOf);
     } else if (childInfo?.isFile()) {
       if (isControlName(child.name) || !IMAGE_EXTENSIONS.has(path.extname(child.name).toLowerCase())) continue;
-      const digest = await hashArchiveFile(absolutePath);
+      const digest = await digestOf(absolutePath, relativePath, childInfo);
       entries.push({ path: relativePath, ...digest });
     } else {
       throw new Error(`Unsupported archive entry: ${relativePath}`);
@@ -95,7 +95,23 @@ function isCanonicalReference(name) {
   return /^model-reference(?:-face)?\.(?:png|jpe?g|webp)$/i.test(name);
 }
 
-export async function buildArchiveInventory(dataDir) {
+/**
+ * The portable archive inventory `{ version, files: [{ path, size, sha256 }] }`,
+ * sorted by path. Options (both optional; without them every file is hashed,
+ * as before):
+ * - `hashCache`: `{ get(path, stat) -> { size, sha256 } | null, set(path, stat, digest) }`.
+ *   A hit (same size, mtimeMs, ino and ctimeMs) reuses the digest without
+ *   reading the file; see `createFileHashCache`.
+ * - `hashFile(absolutePath)`: the hashing function (tests count reads with it).
+ */
+export async function buildArchiveInventory(dataDir, { hashCache = null, hashFile = hashArchiveFile } = {}) {
+  const digestOf = async (absolutePath, relativePath, info) => {
+    const cached = hashCache && info ? hashCache.get(relativePath, info) : null;
+    if (cached) return { size: cached.size, sha256: cached.sha256 };
+    const digest = await hashFile(absolutePath);
+    if (hashCache && info) hashCache.set(relativePath, info, digest);
+    return digest;
+  };
   await assertArchiveRoot(dataDir);
   const entries = [];
   for (const name of ARCHIVE_CATALOGS) {
@@ -103,21 +119,95 @@ export async function buildArchiveInventory(dataDir) {
     const info = await assertNoSymlink(file);
     if (!info) continue;
     if (!info.isFile()) throw new Error(`Archive catalog is not a file: ${name}`);
-    const digest = await hashArchiveFile(file);
+    const digest = await digestOf(file, name, info);
     entries.push({ path: name, ...digest });
   }
-  for (const name of ARCHIVE_MEDIA_ROOTS) await visitAllowedDirectory(dataDir, name, entries);
+  for (const name of ARCHIVE_MEDIA_ROOTS) await visitAllowedDirectory(dataDir, name, entries, digestOf);
   for (const name of ["model-reference.png", "model-reference.jpg", "model-reference.jpeg", "model-reference.webp", "model-reference-face.png", "model-reference-face.jpg", "model-reference-face.jpeg", "model-reference-face.webp"]) {
     if (ARCHIVE_MEDIA_ROOTS.includes(name)) continue;
     const file = path.join(dataDir, name);
     const info = await assertNoSymlink(file);
     if (!info) continue;
     if (!info.isFile()) throw new Error(`Archive reference is not a file: ${name}`);
-    const digest = await hashArchiveFile(file);
+    const digest = await digestOf(file, name, info);
     entries.push({ path: name, ...digest });
   }
   entries.sort((a, b) => a.path.localeCompare(b.path, "en"));
   return { version: ARCHIVE_SCHEMA_VERSION, files: entries };
+}
+
+const HASH_CACHE_VERSION = 1;
+
+function statKey(info) {
+  return { size: info.size, mtimeMs: info.mtimeMs, ino: Number(info.ino), ctimeMs: info.ctimeMs };
+}
+
+/**
+ * A persistent hash cache for `buildArchiveInventory({ hashCache })`:
+ * `path -> { size, mtimeMs, ino, ctimeMs, sha256 }`. It is a cache, not state:
+ * a missing, corrupt or oversized file is ignored and rebuilt. `load()`
+ * before use, `flush()` to persist (atomic write, 0600). Only entries seen
+ * since `load()` are kept, so deleted files drop out.
+ */
+export function createFileHashCache({ file, maxEntries = 200_000 } = {}) {
+  if (!file) throw new TypeError("Hash cache file is required");
+  let entries = new Map();
+  let touched = new Map();
+  let dirty = false;
+  return {
+    async load() {
+      entries = new Map();
+      touched = new Map();
+      dirty = false;
+      try {
+        const info = await lstat(file);
+        if (info.isSymbolicLink() || !info.isFile() || info.size > 128 * 1024 * 1024) return this;
+        const value = JSON.parse(await readFile(file, "utf8"));
+        if (value?.version !== HASH_CACHE_VERSION || !value.entries || typeof value.entries !== "object") return this;
+        for (const [relative, entry] of Object.entries(value.entries)) {
+          if (entries.size >= maxEntries) break;
+          if (entry && Number.isSafeInteger(entry.size) && typeof entry.sha256 === "string" && /^[a-f0-9]{64}$/.test(entry.sha256)) entries.set(relative, entry);
+        }
+      } catch { /* A broken cache is simply empty. */ }
+      return this;
+    },
+    get(relative, info) {
+      const entry = entries.get(relative);
+      const key = statKey(info);
+      if (!entry || entry.size !== key.size || entry.mtimeMs !== key.mtimeMs || entry.ino !== key.ino || entry.ctimeMs !== key.ctimeMs) return null;
+      touched.set(relative, entry);
+      return { size: entry.size, sha256: entry.sha256 };
+    },
+    set(relative, info, digest) {
+      const key = statKey(info);
+      // A file that changed between stat and hash is not cached.
+      if (digest.size !== key.size) return;
+      const entry = { ...key, sha256: digest.sha256 };
+      entries.set(relative, entry);
+      touched.set(relative, entry);
+      dirty = true;
+    },
+    /** Forgets every entry: the next scan rehashes everything. */
+    clear() { entries = new Map(); touched = new Map(); dirty = true; },
+    get size() { return entries.size; },
+    async flush() {
+      if (!dirty && touched.size === entries.size) return;
+      const kept = [...touched.entries()].slice(0, maxEntries);
+      const value = { version: HASH_CACHE_VERSION, entries: Object.fromEntries(kept) };
+      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      const temporary = `${file}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+        await renameWithRetry(temporary, file);
+      } catch (error) {
+        await rm(temporary, { force: true }).catch(() => {});
+        throw error;
+      }
+      entries = new Map(kept);
+      touched = new Map();
+      dirty = false;
+    },
+  };
 }
 
 function inventoryFingerprint(inventory) {
@@ -264,6 +354,60 @@ export async function validateArchive(dataDir, inventory) {
   }
   for (const name of historical) if (!referenced.has(name)) historicalMissing.push(name);
   return { valid: errors.length === 0, errors, historicalMissing: [...new Set(historicalMissing)].sort(), inventory };
+}
+
+/**
+ * The structural validation of `validateArchive` for a candidate snapshot
+ * whose catalogs are staged in `catalogDir` while its media stay where they
+ * are: catalog bytes are checked against the inventory, catalog shapes are
+ * validated, and every referenced media path must be present in the
+ * inventory (media are not read). Legacy historical references are reported,
+ * not errors, as in `validateArchive`.
+ */
+export async function validateArchiveSnapshot({ catalogDir, inventory } = {}) {
+  const errors = [];
+  const historicalMissing = [];
+  if (!inventory || inventory.version !== ARCHIVE_SCHEMA_VERSION || !Array.isArray(inventory.files)) {
+    return { valid: false, errors: ["Unsupported archive inventory schema"], historicalMissing };
+  }
+  const members = new Map();
+  let previous = null;
+  for (const entry of inventory.files) {
+    let relative;
+    try { relative = safeArchivePath(entry?.path); }
+    catch (error) { errors.push(error.message); continue; }
+    if (relative !== entry.path) { errors.push(`Archive path is not canonical: ${entry.path}`); continue; }
+    if (members.has(relative)) { errors.push(`Duplicate archive path: ${relative}`); continue; }
+    if (!isAllowedArchivePath(relative)) { errors.push(`Path is outside the archive allowlist: ${relative}`); continue; }
+    if (previous !== null && previous.localeCompare(relative, "en") > 0) errors.push(`Archive inventory is not sorted: ${relative}`);
+    previous = relative;
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 || "")) errors.push(`Invalid inventory entry: ${relative}`);
+    members.set(relative, entry);
+  }
+  const referenced = new Set();
+  const historical = new Set();
+  for (const name of ARCHIVE_CATALOGS) {
+    const entry = members.get(name);
+    const file = path.join(catalogDir, name);
+    let bytes;
+    try { bytes = await readFile(file); }
+    catch (error) {
+      if (error.code !== "ENOENT") errors.push(`Could not read archive catalog ${name}: ${error.message}`);
+      else if (entry) errors.push(`Missing staged catalog: ${name}`);
+      continue;
+    }
+    if (!entry) { errors.push(`Staged catalog is absent from inventory: ${name}`); continue; }
+    if (bytes.length !== entry.size || sha256(bytes) !== entry.sha256) { errors.push(`Archive checksum mismatch: ${name}`); continue; }
+    try {
+      const content = JSON.parse(bytes.toString("utf8"));
+      const shapeError = validateCatalogShape(name, content);
+      if (shapeError) errors.push(shapeError);
+      visitMediaReferences(content, "", "", referenced, historical);
+    } catch (error) { errors.push(`Could not read archive catalog ${name}: ${error.message}`); }
+  }
+  for (const relative of referenced) if (!members.has(relative)) errors.push(`Referenced media is absent from inventory: ${relative}`);
+  for (const name of historical) if (!referenced.has(name)) historicalMissing.push(name);
+  return { valid: errors.length === 0, errors, historicalMissing: [...new Set(historicalMissing)].sort() };
 }
 
 /**

@@ -12,6 +12,8 @@ import { variantApi } from "./variant-api.mjs";
 import { cheatSheetsApi } from "./cheat-sheets-api.mjs";
 import { browserStateApi } from "./browser-state-api.mjs";
 import { googleDriveApi } from "./google-drive-api.mjs";
+import { cloudflareR2SettingsApi } from "./cloudflare-r2-settings-api.mjs";
+import { cloudflareR2ArchiveApi } from "./cloudflare-r2-archive-api.mjs";
 
 /**
  * The one ordered list of Wardrobe server plugins, shared by `vite.config.mjs`
@@ -27,8 +29,12 @@ import { googleDriveApi } from "./google-drive-api.mjs";
  * setup API writes it (Vite restarts itself instead); see wardrobeSetupApi.
  */
 export function apiPlugins({ env, react, onEnvSaved } = {}) {
+  // One Drive instance, shared with the R2 archive plugin: R2 replaces the
+  // Drive sync and turns it off after its first complete snapshot.
+  const drive = googleDriveApi({ env });
+  const r2Archive = cloudflareR2ArchiveApi({ env, drivePlugin: drive });
   return [
-    googleDriveApi({ env }),
+    drive,
     ...(react ? [react] : []),
     responsiveImageApi(),
     wardrobeImportApi({ env }),
@@ -38,6 +44,8 @@ export function apiPlugins({ env, react, onEnvSaved } = {}) {
     suggestionsApi({ env }),
     mirrorApi({ env }),
     wardrobeSetupApi({ env, onEnvSaved }),
+    cloudflareR2SettingsApi({ env, onEnvSaved, isBackupActive: () => r2Archive.isBackupActive(), archiveStatus: () => r2Archive.archiveStatus() }),
+    r2Archive,
     preferencesApi({ env }),
     colorProfileApi({ env }),
     variantApi({ env }),

@@ -75,7 +75,9 @@ test("the plugin registry keeps the Vite order and the react slot", async () => 
     "wardrobe-import-job-api",
     ...withReact.slice(4),
   ]);
-  assert.equal(withReact.length, 15);
+  // 16 + the Cloudflare R2 archive plugin (docs/cloudflare-r2-feature-03.md), right after the R2 settings one.
+  assert.equal(withReact.length, 17);
+  assert.equal(withReact[withReact.indexOf("wardrobe-cloudflare-r2-settings-api") + 1], "wardrobe-cloudflare-r2-archive-api");
   const standalone = apiPlugins({ env: {} }).map((plugin) => plugin.name);
   assert.deepEqual(standalone, withReact.filter((name) => name !== "react-marker"));
 

@@ -380,7 +380,7 @@ async function readJsonFile(client, id, maxBytes = 16 * 1024 * 1024) {
 }
 
 // Catalog emptiness is asynchronous because catalogs may be large even though media hashing is streamed.
-async function isSemanticallyEmpty(inventory, directory) {
+export async function isSemanticallyEmpty(inventory, directory) {
   if (inventory.files.some((entry) => !ARCHIVE_CATALOGS.includes(entry.path))) return false;
   for (const entry of inventory.files) {
     let value;

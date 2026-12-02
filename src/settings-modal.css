@@ -31,12 +31,10 @@
 }
 
 .settings-tab.is-active { border-bottom-color: var(--ink); color: var(--ink); }
-.settings-tab.is-disabled { opacity: .45; }
-.settings-tab.is-disabled.is-active { border-bottom-color: var(--muted); }
 .settings-tab:focus-visible { outline: 2px solid var(--accent-warm); outline-offset: 2px; border-radius: var(--r-sm, 4px); }
 
 @media (hover: hover) and (pointer: fine) {
-  .settings-tab:hover:not(.is-active):not(.is-disabled) { color: var(--ink-soft); }
+  .settings-tab:hover:not(.is-active) { color: var(--ink-soft); }
 }
 
 /* The gear's TEST/PROD dot, repeated on the AI tab — inline here, not pinned

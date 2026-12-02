@@ -1,15 +1,14 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createArchiveRequestHandler } from "./archive-coordinator.mjs";
 import path from "node:path";
-import { parseEnv } from "node:util";
 import sharp from "sharp";
 import { AI_PROVIDERS, atomicJson, isSameOriginRequest, resolveApiKey, resolveProvider } from "./import-job-api.mjs";
 import { ArchiveCatalogPreflightError, prepareArchiveDirectory, preserveOriginal, reportSkippedArchiveStartup } from "./archive-store.mjs";
 import { isCatalogBusy } from "./fs-durability.mjs";
 import { isManagedConfig, MANAGED_CONFIG_MESSAGE } from "./runtime-config.mjs";
+import { updateEnvFile } from "./env-file.mjs";
 
 const WRITABLE_KEYS = new Set(["AI_PROVIDER", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY_TEST", "GEMINI_API_KEY_PROD", "MINIMAX_API_KEY"]);
-const ENV_LINE = /^([A-Z0-9_]+)=/;
 
 function json(res, status, value) {
   res.statusCode = status;
@@ -31,40 +30,9 @@ async function body(req, limit = 15 * 1024 * 1024) {
   catch { throw Object.assign(new Error("Expected a JSON request body"), { status: 400 }); }
 }
 
-async function readTextFile(file) {
-  try { return await readFile(file, "utf8"); }
-  catch (error) { if (error.code === "ENOENT") return null; throw error; }
-}
-
-// Rewrites matching KEY=... lines in place (preserving every other line, including comments)
-// and appends any keys that weren't already present, so a hand-edited .env keeps its shape.
-export function upsertEnvValues(content, values) {
-  const lines = (content ?? "").split("\n");
-  const seen = new Set();
-  const updated = lines.map((line) => {
-    const match = line.match(ENV_LINE);
-    if (match && Object.prototype.hasOwnProperty.call(values, match[1])) {
-      seen.add(match[1]);
-      return `${match[1]}=${values[match[1]]}`;
-    }
-    return line;
-  });
-  const additions = Object.entries(values).filter(([key]) => !seen.has(key));
-  if (additions.length) {
-    if (updated.length && updated[updated.length - 1].trim() !== "") updated.push("");
-    for (const [key, value] of additions) updated.push(`${key}=${value}`);
-  }
-  while (updated.length > 1 && updated[updated.length - 1] === "" && updated[updated.length - 2] === "") updated.pop();
-  return `${updated.join("\n").replace(/\n+$/, "")}\n`;
-}
-
-/**
- * Parses .env text the way `node --env-file` does (`KEY=value`, quotes,
- * `export`, comments), so a reload sees exactly what a restart would.
- */
-export function parseEnvContent(content) {
-  return parseEnv(String(content ?? ""));
-}
+// .env parsing and editing live in env-file.mjs (shared with the Cloudflare
+// R2 settings API); re-exported here for existing importers.
+export { parseEnvContent, upsertEnvValues } from "./env-file.mjs";
 
 /**
  * Which providers have a key saved, as yes/no — the keys themselves never leave
@@ -97,12 +65,8 @@ export function wardrobeSetupApi(options = {}) {
   const managed = () => isManagedConfig(setting);
 
   async function saveEnvValues(values) {
-    const envPath = path.join(root, ".env");
-    const examplePath = path.join(root, ".env.example");
-    const existing = (await readTextFile(envPath)) ?? (await readTextFile(examplePath)) ?? "";
-    const content = upsertEnvValues(existing, values);
-    await writeFile(envPath, content);
-    return { envPath, content };
+    const { envPath, content } = await updateEnvFile(root, { set: values });
+    return { envPath, content, removed: [] };
   }
 
   async function handler(req, res, next) {

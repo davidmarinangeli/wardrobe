@@ -154,12 +154,12 @@ function Dropzone({ label, hint, required, uploaded, previewUrl, busy, onFile })
   );
 }
 
-function WelcomeStep({ onNext, managed = false }) {
+function WelcomeStep({ onNext, managed = false, onRestoreFromR2 }) {
   return (
     <div className="onboarding-step">
       <p className="onboarding-eyebrow">Setup</p>
       <h2>Welcome to your wardrobe</h2>
-      <p className="onboarding-lede">A local-first closet: detect clothes from a photo, plan outfits, keep a mood board and a wishlist, and see yourself wearing anything in it. AI imports and modeled photos need an AI API key and a reference photo. Archive and Google Drive settings are available from the shortcut in this panel.</p>
+      <p className="onboarding-lede">A local-first closet: detect clothes from a photo, plan outfits, keep a mood board and a wishlist, and see yourself wearing anything in it. AI imports and modeled photos need an AI API key and a reference photo. Archive and cloud backup settings (Google Drive, Cloudflare R2) are available from the shortcut in this panel.</p>
       <ul className="onboarding-highlights">
         <li>Detects every clothing item in a photo and cuts it out cleanly</li>
         <li>Generates an editorial photo of you wearing each piece — or a full outfit</li>
@@ -168,6 +168,12 @@ function WelcomeStep({ onNext, managed = false }) {
           ? <li>The working archive lives on this computer; an optional Drive backup copies it. AI keys stay in the Wardrobe desktop app and are excluded from the archive.</li>
           : <li>The working archive lives in <code>data/</code>; an optional Drive backup copies it. AI keys stay in the local <code>.env</code> and are excluded from the archive.</li>}
       </ul>
+      {onRestoreFromR2 && (
+        <p className="onboarding-r2-restore" lang="it">
+          <button type="button" className="secondary-button" onClick={onRestoreFromR2}>Ho già un backup su Cloudflare R2</button>
+          <span>Ripristina il tuo archivio da un altro computer. Non serve una chiave AI.</span>
+        </p>
+      )}
       <div className="onboarding-actions">
         <span className="action-spacer" />
         <button className="primary-button" type="button" onClick={onNext}>Get started <ArrowRight size={14} weight="bold" /></button>
@@ -706,7 +712,7 @@ export function AiSettings({ setup, onSetupChange, onModeChange }) {
   );
 }
 
-export function Onboarding({ setup, onSetupChange, onModeChange, onClose, onOpenStorage, active = true }) {
+export function Onboarding({ setup, onSetupChange, onModeChange, onClose, onOpenStorage, onRestoreFromR2, active = true }) {
   const [step, setStep] = useState(() => initialStepFor(setup));
   // checkSetup() always resolves a provider — falling back to "openai" — even when nothing has
   // been configured yet, so that fallback can't be trusted as a real choice. Only treat
@@ -745,9 +751,9 @@ export function Onboarding({ setup, onSetupChange, onModeChange, onClose, onOpen
       <StepDots step={step} steps={managed ? MANAGED_STEPS : STEPS} />
       <div className="onboarding-storage-shortcut">
         <span>Archive settings</span>
-        <button type="button" onClick={onOpenStorage}><span aria-hidden="true">↗</span> Archive / Google Drive</button>
+        <button type="button" onClick={onOpenStorage}><span aria-hidden="true">↗</span> Archive / Cloud backup</button>
       </div>
-      {step === "welcome" && <WelcomeStep managed={managed} onNext={() => setStep("provider")} />}
+      {step === "welcome" && <WelcomeStep managed={managed} onNext={() => setStep("provider")} onRestoreFromR2={onRestoreFromR2} />}
       {(step === "provider" || step === "keys") && managed && (
         <ManagedProviderStep providers={providers} onNext={() => setStep("photos")} onBack={() => setStep("welcome")} />
       )}

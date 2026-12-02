@@ -10,7 +10,17 @@ import {
   validatePort,
   validateRedirectUri,
   validateSecretValue,
+  deriveR2Endpoint,
+  normalizeR2Field,
+  parseR2EndpointPaste,
+  r2CredentialWarning,
+  r2ErrorText,
+  r2Hint,
+  r2StateLabel,
+  validateR2Field,
 } from "../src/validation.js";
+// The cases shared with the server (shared/cloudflare-r2-config.mjs) and Rust (config.rs).
+import fixture from "../../shared/fixtures/cloudflare-r2-validation.json";
 
 describe("parseOverrides", () => {
   it("keeps valid KEY=value lines in order and skips blanks and comments", () => {
@@ -96,5 +106,42 @@ describe("formatting", () => {
     expect(formatUptime(42)).toBe("42 s");
     expect(formatUptime(3720)).toBe("1 h 2 min");
     expect(formatUptime(90000)).toBe("1 d 1 h");
+  });
+});
+
+describe("Cloudflare R2", () => {
+  it("normalizes and validates every shared fixture case like the server and Rust", () => {
+    expect(fixture.fields.length).toBeGreaterThan(20);
+    for (const item of fixture.fields) {
+      const normalized = normalizeR2Field(item.field, item.input);
+      expect(normalized, `${item.field} ${JSON.stringify(item.input)}`).toBe(item.normalized);
+      expect(validateR2Field(item.field, normalized) === null, `${item.field} ${JSON.stringify(item.input)}`).toBe(item.valid);
+      if (item.field === "accessKeyId" || item.field === "secretAccessKey") {
+        expect(Boolean(r2CredentialWarning(item.field, normalized)), `${item.field} warning`).toBe(item.warning);
+      }
+    }
+  });
+
+  it("reads pasted endpoints, derives endpoints and hints like the fixture", () => {
+    for (const item of fixture.endpointPaste) {
+      expect(parseR2EndpointPaste(item.input)).toEqual(item.accountId ? { accountId: item.accountId, jurisdiction: item.jurisdiction } : null);
+    }
+    for (const item of fixture.endpoints) expect(deriveR2Endpoint(item.accountId, item.jurisdiction)).toBe(item.endpoint);
+    for (const item of fixture.hints) expect(r2Hint(item.input)).toBe(item.hint);
+  });
+
+  it("points R2 overrides to the R2 section, but keeps the endpoint override", () => {
+    for (const key of ["CLOUDFLARE_R2_ACCOUNT_ID", "CLOUDFLARE_R2_JURISDICTION", "CLOUDFLARE_R2_BUCKET", "CLOUDFLARE_R2_PREFIX", "CLOUDFLARE_R2_ACCESS_KEY_ID", "CLOUDFLARE_R2_SECRET_ACCESS_KEY"]) {
+      expect(parseOverrides(`${key}=x`).errors[0].message).toContain("Cloudflare R2 section");
+    }
+    expect(parseOverrides("CLOUDFLARE_R2_ENDPOINT=http://127.0.0.1:9000")).toEqual({ entries: [{ key: "CLOUDFLARE_R2_ENDPOINT", value: "http://127.0.0.1:9000" }], errors: [] });
+  });
+
+  it("words server error codes in English and labels states", () => {
+    expect(r2ErrorText({ code: "r2_bucket_not_found", message: "Il bucket non esiste" })).toContain("jurisdiction");
+    expect(r2ErrorText({ code: "something_new", message: "Messaggio" })).toBe("Messaggio");
+    expect(r2ErrorText(null)).toBe("");
+    expect(r2StateLabel("connected")).toBe("Connected");
+    expect(r2StateLabel("configured")).toBe("Not tested yet");
   });
 });

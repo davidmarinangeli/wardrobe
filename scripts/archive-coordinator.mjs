@@ -9,6 +9,17 @@ const leasesContext = new AsyncLocalStorage();
 const recoveryByRoot = new Map();
 const recoveryPending = new Map();
 const writersInFlight = new Set();
+const writtenListeners = new Map();
+
+// Recovery providers run in this order, before any writer. A provider that
+// has not registered a callback (the CLI, or a plugin not configured yet)
+// runs its worker-less default, so an interrupted restore of any provider
+// always blocks or repairs the archive before the first write.
+const DEFAULT_RECOVERY_ORDER = Object.freeze(["google-drive", "cloudflare-r2"]);
+const DEFAULT_RECOVERIES = Object.freeze({
+  "google-drive": async (root) => (await import("./archive-restore.mjs")).recoverArchiveRestore({ dataDir: root }),
+  "cloudflare-r2": async (root) => (await import("./cloudflare-r2-recovery.mjs")).recoverR2Restore({ dataDir: root }),
+});
 
 export class ArchiveMaintenanceError extends Error {
   constructor(code = "archive_maintenance", { cause } = {}) {
@@ -225,6 +236,29 @@ async function runWithNewWriteLease(root, task) {
   finally {
     await drainBackground(context);
     await releaseWriter(lease);
+    notifyArchiveWritten(root);
+  }
+}
+
+/**
+ * Subscribes to "a writer lease was released" for one archive root, the
+ * in-process signal backup workers debounce. The payload is `{ root, at }`
+ * only. Returns the unsubscribe function.
+ */
+export function onArchiveWritten(dataDir, listener) {
+  if (typeof listener !== "function") throw new TypeError("Archive written listener is required");
+  const root = path.resolve(dataDir);
+  if (!writtenListeners.has(root)) writtenListeners.set(root, new Set());
+  writtenListeners.get(root).add(listener);
+  return () => { writtenListeners.get(root)?.delete(listener); };
+}
+
+function notifyArchiveWritten(root) {
+  const listeners = writtenListeners.get(root);
+  if (!listeners?.size) return;
+  const event = Object.freeze({ root, at: Date.now() });
+  for (const listener of [...listeners]) {
+    try { listener(event); } catch { /* a listener never breaks a writer */ }
   }
 }
 
@@ -266,6 +300,9 @@ export function createArchiveRequestHandler(dataDir, handler) {
   return function archiveRequestHandler(req, res, next) {
     const url = new URL(req.url || "/", "http://localhost");
     if (!url.pathname.startsWith("/api/")) return handler(req, res, next);
+    // Routes admission lets through without a lease must not take one here
+    // either: during maintenance the lease fails and the request would hang.
+    if (isR2AdmissionExempt(req.method, url.pathname) && !activeLease(dataDir)) return handler(req, res, next);
     return trackArchivePromise(dataDir, async () => {
       try { return await handler(req, res, next); }
       catch (error) { return next(error); }
@@ -273,11 +310,27 @@ export function createArchiveRequestHandler(dataDir, handler) {
   };
 }
 
+/** Routes of the R2 archive plugin that manage the archive gate on their own. */
+export function isR2ArchiveRoute(pathname) {
+  return typeof pathname === "string" && pathname.startsWith("/api/cloudflare-r2/archive/");
+}
+
+/** R2 requests that run without a writer lease: status/config reads and archive routes. */
+export function isR2AdmissionExempt(method, pathname) {
+  if (isR2ArchiveRoute(pathname)) return true;
+  return method === "GET" && (pathname === "/api/cloudflare-r2/status" || pathname === "/api/cloudflare-r2/config");
+}
+
 export function createArchiveAdmissionMiddleware(dataDir) {
   const root = path.resolve(dataDir);
   return function archiveAdmission(req, res, next) {
     const url = new URL(req.url || "/", "http://localhost");
     if (!url.pathname.startsWith("/api/") || url.pathname === "/api/google-drive/status" || url.pathname.startsWith("/api/google-drive/")) return next();
+    // Cloudflare R2 settings reads stay available during maintenance (they
+    // report it); their writes and the connection test wait for the lease.
+    // R2 archive decisions (preview, choice, restore, sync-now, disable) take
+    // maintenance themselves; inside a writer lease they would wait on it.
+    if (isR2AdmissionExempt(req.method, url.pathname)) return next();
     void withArchiveWriteLease(root, () => new Promise((resolve) => {
       // The client can hang up while the lease is being acquired (a page
       // reload aborts its in-flight fetches). Its close event has then already
@@ -346,22 +399,48 @@ export async function withArchiveMaintenance(dataDir, task, { recovery = false, 
   }
 }
 
-export function setArchiveRecovery(dataDir, recovery) {
+/**
+ * Registers the recovery of one provider for one archive root. Registrations
+ * keep their first-registration order; registering a name again replaces its
+ * callback in place.
+ */
+export function registerArchiveRecovery(dataDir, name, recovery) {
+  if (typeof name !== "string" || !name) throw new TypeError("Archive recovery name is required");
   if (typeof recovery !== "function") throw new TypeError("Archive recovery callback is required");
-  recoveryByRoot.set(path.resolve(dataDir), recovery);
+  const root = path.resolve(dataDir);
+  if (!recoveryByRoot.has(root)) recoveryByRoot.set(root, new Map());
+  recoveryByRoot.get(root).set(name, recovery);
 }
 
+/** The Google Drive registration, kept under its historical name. */
+export function setArchiveRecovery(dataDir, recovery) {
+  registerArchiveRecovery(dataDir, "google-drive", recovery);
+}
+
+function recoveriesFor(root) {
+  const registered = recoveryByRoot.get(root) || new Map();
+  const names = [...DEFAULT_RECOVERY_ORDER, ...[...registered.keys()].filter((name) => !DEFAULT_RECOVERY_ORDER.includes(name))];
+  return names.map((name) => [name, registered.get(name) || (() => DEFAULT_RECOVERIES[name](root))]);
+}
+
+/**
+ * Runs every provider's recovery for the root, in order and one at a time.
+ * A failure does not skip the providers after it (each recovers its own
+ * journal); the first error is rethrown once all have run, so writers stay
+ * blocked. Resolves to `{ [name]: result }`.
+ */
 export async function ensureArchiveRecovered(dataDir) {
   const root = path.resolve(dataDir);
   if (recoveryPending.has(root)) return recoveryPending.get(root);
   const task = (async () => {
-    let recovery = recoveryByRoot.get(root);
-    if (!recovery) {
-      const module = await import("./archive-restore.mjs");
-      recovery = () => module.recoverArchiveRestore({ dataDir: root });
-      recoveryByRoot.set(root, recovery);
+    const results = {};
+    let firstError = null;
+    for (const [name, recovery] of recoveriesFor(root)) {
+      try { results[name] = await recovery(); }
+      catch (error) { firstError ||= error; }
     }
-    const result = await recovery();
+    if (firstError) throw firstError;
+    const result = results["google-drive"] ?? results;
     const paths = await ensureControlDirectory(root);
     const release = await acquireGate(paths);
     try {

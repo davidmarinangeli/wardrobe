@@ -2,7 +2,7 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { createGoogleDriveService, GoogleDriveError } from "./google-drive-auth.mjs";
 import { getGoogleDriveSyncWorker } from "./google-drive-sync.mjs";
-import { hasGoogleDrivePrivatePathComponent } from "./google-drive-private-path.mjs";
+import { hasPrivateControlPathComponent as hasGoogleDrivePrivatePathComponent } from "./google-drive-private-path.mjs";
 import { createArchiveAdmissionMiddleware, ensureArchiveRecovered, setArchiveRecovery } from "./archive-coordinator.mjs";
 import { createGoogleDriveArchiveManager, recoverArchiveRestore } from "./archive-restore.mjs";
 import { isForwardedSameOriginRequest } from "./same-origin.mjs";
@@ -135,7 +135,7 @@ export function createPrivateFileGuard({ root, privateDir, publicDir = path.join
     } catch {
       // If path resolution fails, fail closed for any request mentioning the
       // private control directory name. This does not reveal whether it exists.
-      if (decodePath(pathname)?.includes(".google-drive")) {
+      if (decodePath(pathname)?.includes(path.basename(resolvedPrivate))) {
         res.statusCode = 404;
         res.setHeader("Cache-Control", "no-store");
         res.end("Not found");
@@ -212,6 +212,7 @@ function safeError(error) {
     "drive_ancestry_too_deep", "drive_parent_not_folder", "root_mutation_forbidden", "created_file_outside_target",
     "updated_file_moved", "malformed_page_token", "repeated_page_token", "drive_listing_too_large", "drive_listing_too_many_pages",
     "archive_maintenance", "archive_control_invalid", "archive_invalid", "snapshot_changed", "sync_conflict",
+    "drive_sync_retired",
   ]);
   const exposedCode = allowed.has(code) ? code : "google_unavailable";
   const safeMessages = {
@@ -272,6 +273,7 @@ function safeError(error) {
     archive_invalid: "L’archivio selezionato non è completo o non è valido.",
     snapshot_changed: "L’archivio è cambiato dopo l’anteprima. Rivedi la scelta.",
     sync_conflict: "La scelta dell’archivio è scaduta o non corrisponde all’anteprima.",
+    drive_sync_retired: "La sincronizzazione con Google Drive è stata sostituita da Cloudflare R2. Puoi ancora ripristinare da Google Drive.",
     google_unavailable: "Google Drive non è raggiungibile in questo momento.",
   };
   return { error: { code: exposedCode, message: safeMessages[exposedCode] || safeMessages.google_unavailable, retryable: Boolean(error?.retryable) } };
@@ -383,6 +385,13 @@ export function googleDriveApi(options = {}) {
         }
         if (!sameOriginOrProxied(req, service)) throw new GoogleDriveError("cross_origin_request", "Cross-origin request rejected", { status: 403 });
         const body = await readJsonBody(req);
+        // Cloudflare R2 replaces the Drive sync: an activation is accepted only
+        // while a Drive sync is already on (it keeps running until R2 has its
+        // first complete snapshot). Restore from Drive is unchanged.
+        if ((previewRoutes.get(route) === "activation" || choiceRoutes.get(route) === "activation")
+            && !(await syncWorker?.getSafeStatus())?.backupEnabled) {
+          throw new GoogleDriveError("drive_sync_retired", "Drive sync activation is retired", { status: 409 });
+        }
         if (previewRoutes.has(route)) return json(res, 200, await archiveManager.preview(previewRoutes.get(route)));
         if (choiceRoutes.has(route)) return json(res, 202, await archiveManager.choose({ ...body, operation: choiceRoutes.get(route) }));
         if (route === "/api/google-drive/archive/retry") return json(res, 200, await syncWorker.retryNow());

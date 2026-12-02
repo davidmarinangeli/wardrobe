@@ -209,7 +209,7 @@ function backupState(status) {
 
 // `open` is true while the Archive tab is on screen, so the focus moves below
 // only happen when someone can see where focus went.
-export function ArchiveSettings({ controller, snapshot, open }) {
+export function ArchiveSettings({ controller, snapshot, open, r2BackupEnabled = false, onMigrate }) {
   const backupHeadingRef = useRef(null);
   const operationSectionRef = useRef(null);
   const operationHeadingRef = useRef(null);
@@ -404,16 +404,20 @@ export function ArchiveSettings({ controller, snapshot, open }) {
                     Disattiva backup
                   </button>
                 ) : (
-                  <button className="primary-button" type="button" disabled={!status || blocked || !hasVerifiedFolder} aria-busy={busy === "activation-preview"} onClick={() => void controller.openPreview("activation")}>
-                    {busy === "activation-preview" ? spinner : <CloudArrowUp size={15} aria-hidden="true" />}
-                    {busy === "activation-preview" ? "Controllo le copie…" : "Attiva backup"}
-                  </button>
+                  // Cloudflare R2 replaces the Drive sync: no new activation (the server answers drive_sync_retired).
+                  <p className="drive-hint">La sincronizzazione automatica ora usa Cloudflare R2.{onMigrate && <> <button type="button" className="link-button" onClick={onMigrate}>Apri Cloudflare R2</button></>}</p>
                 )}
               </div>
             )}
           </div>
         </div>
         <p className="drive-backup__state"><span className={`drive-dot is-${backup.tone}`} aria-hidden="true" />{backup.label}</p>
+        {status?.backupEnabled && (
+          <div className="drive-alert r2-replaces-drive" role="note">
+            <p>Questa sincronizzazione verrà sostituita da Cloudflare R2: al primo backup completo su R2 si spegne da sola e la copia su Drive resta.</p>
+            {onMigrate && <button type="button" className="secondary-button" onClick={onMigrate}>Migra a Cloudflare R2</button>}
+          </div>
+        )}
         {backup.detail && <p className="drive-hint">{backup.detail}</p>}
         {syncing && (
           <>
@@ -454,7 +458,7 @@ export function ArchiveSettings({ controller, snapshot, open }) {
       <section className="drive-restore" aria-labelledby="drive-restore-heading">
         <div>
           <h3 id="drive-restore-heading">Ripristina da Google Drive</h3>
-          <p>Sostituisce tutti i dati sul computer con la copia su Drive. Quello che c’è solo sul computer va perso.</p>
+          <p>Sostituisce tutti i dati sul computer con la copia su Drive. Quello che c’è solo sul computer va perso.{r2BackupEnabled ? " Il contenuto ripristinato verrà poi caricato su Cloudflare R2." : ""}</p>
         </div>
         <button className="secondary-button" type="button" disabled={!hasVerifiedFolder || blocked || Boolean(snapshot.preview)} aria-busy={busy === "restore-preview"} onClick={() => void controller.openPreview("restore")}>
           {busy === "restore-preview" ? spinner : <CloudArrowDown size={16} aria-hidden="true" />}

@@ -66,6 +66,7 @@ code { font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; word-br
 .tile--ai { background-color: #8b5cf6; }
 .tile--storage { background-color: #3b82f6; }
 .tile--drive { background-color: #e5960b; }
+.tile--r2 { background-color: #f6821f; }
 .tile--general { background-color: #7d7f86; }
 .tile--remote { background-color: #0ea5c9; }
 
@@ -98,6 +99,11 @@ h3 { margin: 0 0 6px; font-size: 14px; }
 .status-running { color: var(--ok); }
 .status-starting { color: var(--warn); }
 .status-failed { color: var(--error); }
+/* Cloud backup summary (CloudBackupCard). */
+.status-warn { color: var(--warn); }
+.status-error { color: var(--error); }
+.status-muted { color: var(--muted); }
+.status-busy { color: inherit; font-variant-numeric: tabular-nums; }
 .error { color: var(--error); margin: 4px 0 0; }
 .errors { color: var(--error); margin: 0; padding-left: 18px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -134,6 +140,10 @@ textarea { width: 100%; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Consolas,
 .secret-state { font-size: 13px; }
 .secret-state.is-set { color: var(--ok); }
 .secret-state.is-unset { color: var(--muted); }
+.r2-credentials { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+.r2-credentials dt { font-size: 12px; color: var(--muted); }
+.r2-credentials dd { margin: 0; }
+.r2-credentials__form { display: grid; gap: 10px; }
 .confirm { display: grid; gap: 8px; padding: 10px; border: 1px dashed var(--border); border-radius: 8px; }
 .subsection { display: grid; gap: 6px; margin-top: 6px; }
 

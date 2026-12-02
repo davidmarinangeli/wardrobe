@@ -13,6 +13,11 @@ publish = false
 name = "wardrobe_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# The testing build ("Wardrobe Dev", tauri.dev.conf.json): its own keychain
+# service and default port, no automatic update checks.
+dev-channel = []
+
 [build-dependencies]
 tauri-build = { version = "2.7", features = [] }
 

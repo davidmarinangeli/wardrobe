@@ -19,6 +19,7 @@ const RUNNING = {
 function emptySecrets() {
   return Object.fromEntries([
     "GEMINI_API_KEY_PROD", "GEMINI_API_KEY_TEST", "GOOGLE_DRIVE_CLIENT_SECRET", "MINIMAX_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY",
+    "CLOUDFLARE_R2_ACCESS_KEY_ID", "CLOUDFLARE_R2_SECRET_ACCESS_KEY",
   ].map((name) => [name, { present: false, hint: null }]));
 }
 
@@ -40,7 +41,8 @@ function fakeBackend({ hasKey = true, update = UP_TO_DATE, checkResult = AVAILAB
   const config = {
     config: {
       port: 5173, data_dir: null, cache_dir: null, allowed_hosts: [], launch_at_login: false, start_hidden: false,
-      overrides: [], provider: "openai", google_drive: { client_id: "", redirect_uri: null, folder_id: "" }, open_wardrobe_in: "window",
+      overrides: [], provider: "openai", google_drive: { client_id: "", redirect_uri: null, folder_id: "" },
+      cloudflare_r2: { account_id: "", jurisdiction: null, bucket: "", prefix: "" }, open_wardrobe_in: "window",
       remote_access: false,
     },
     data_dir: "/u/data", cache_dir: "/u/cache", default_data_dir: "/u/data", default_cache_dir: "/u/cache",
@@ -279,7 +281,7 @@ describe("control panel", () => {
     const badge = (label) => railItem(label).querySelector(".badge");
     expect(badge("AI provider").getAttribute("aria-label")).toBe("OpenAI key set");
     expect(badge("AI provider").classList.contains("badge--ok")).toBe(true);
-    for (const label of ["Status", "Storage", "Google Drive", "General", "Remote access"]) expect(badge(label)).toBeNull();
+    for (const label of ["Status", "Storage", "Google Drive", "Cloudflare R2", "General", "Remote access"]) expect(badge(label)).toBeNull();
   });
 
   it("orders the rail in three groups separated by dividers", async () => {
@@ -287,7 +289,7 @@ describe("control panel", () => {
     await render(<App />);
     const groups = [...container.querySelectorAll(".rail__groups > ul")]
       .map((list) => [...list.querySelectorAll(".rail__label")].map((node) => node.textContent.trim()));
-    expect(groups).toEqual([["Status", "General", "AI provider"], ["Storage", "Google Drive"], ["Remote access"]]);
+    expect(groups).toEqual([["Status", "General", "AI provider"], ["Storage", "Google Drive", "Cloudflare R2"], ["Remote access"]]);
     expect(container.querySelectorAll(".rail__groups > hr.rail__divider")).toHaveLength(2);
     expect(railItem("Updates")).toBeUndefined();
   });
@@ -451,6 +453,16 @@ describe("updates", () => {
     expect(sectionStatus("drive", { config: partial, secrets: {} }).kind).toBe("attention");
     const full = config({ google_drive: { client_id: "id.apps.googleusercontent.com", folder_id: "folder123" } });
     expect(sectionStatus("drive", { config: full, secrets: secrets(["GOOGLE_DRIVE_CLIENT_SECRET"]) }).kind).toBe("ok");
+    // R2 is optional too: account ID, bucket and both credentials make it complete.
+    expect(sectionStatus("r2", { config: config(), secrets: {} })).toBeNull();
+    const r2 = (patch) => config({ cloudflare_r2: { account_id: "", jurisdiction: null, bucket: "", prefix: "", ...patch } });
+    expect(sectionStatus("r2", { config: r2({ jurisdiction: "eu" }), secrets: {} })).toBeNull();
+    expect(sectionStatus("r2", { config: r2({ bucket: "wardrobe" }), secrets: {} }).kind).toBe("attention");
+    expect(sectionStatus("r2", { config: r2({}), secrets: secrets(["CLOUDFLARE_R2_ACCESS_KEY_ID"]) }).kind).toBe("attention");
+    const complete = r2({ account_id: "0123456789abcdef0123456789abcdef", bucket: "wardrobe" });
+    const pair = secrets(["CLOUDFLARE_R2_ACCESS_KEY_ID", "CLOUDFLARE_R2_SECRET_ACCESS_KEY"]);
+    expect(sectionStatus("r2", { config: complete, secrets: pair })).toEqual({ kind: "ok", label: "Cloudflare R2 configured" });
+    expect(sectionStatus("r2", { config: complete, secrets: { ...pair, CLOUDFLARE_R2_SECRET_ACCESS_KEY: { present: false, error: "denied" } } }).kind).toBe("attention");
     expect(sectionStatus("remote", { config: config({ remote_access: true }) }).kind).toBe("ok");
     expect(sectionStatus("status", { server: { state: "running" } })).toBeNull();
     expect(sectionStatus("status", { server: { state: "failed" } }).kind).toBe("error");

@@ -53,21 +53,37 @@ fn show(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+/// The web UI address of a control-panel section link: only known sections,
+/// as query parameters the web UI consumes and removes (like `googleDrive`).
+pub fn wardrobe_section_url(port: u16, section: Option<&str>) -> Option<String> {
+    match section {
+        None => Some(app_url(port)),
+        Some("cloud-backup") => Some(format!("{}?settings=archive&provider=r2", app_url(port))),
+        Some(_) => None,
+    }
+}
+
 /// Shows the Wardrobe window, creating it if needed, at the running server's
 /// address. Falls back to the control window when the server is not running.
 pub fn open_wardrobe(app: &AppHandle) -> Result<(), String> {
+    open_wardrobe_section(app, None)
+}
+
+/// `open_wardrobe` on a section of the web UI (`wardrobe_section_url`); a
+/// section always navigates, so the web UI opens it even when already loaded.
+pub fn open_wardrobe_section(app: &AppHandle, section: Option<&str>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let Some(port) = state.sidecar.state().running_port() else {
         open_control(app)?;
         return Err("The Wardrobe server is not running".into());
     };
-    let url = app_url(port);
+    let url = wardrobe_section_url(port, section).ok_or_else(|| "Unknown Wardrobe section".to_string())?;
     if let Some(window) = app.get_webview_window(WARDROBE) {
         let at_server = window
             .url()
             .map(|current| is_server_url(&current, port))
             .unwrap_or(false);
-        if !at_server {
+        if !at_server || section.is_some() {
             let parsed: Url = url.parse().map_err(|e| format!("{e}"))?;
             window.navigate(parsed).map_err(|e| e.to_string())?;
         }
@@ -77,7 +93,7 @@ pub fn open_wardrobe(app: &AppHandle) -> Result<(), String> {
     let parsed: Url = url.parse().map_err(|e| format!("{e}"))?;
     let opener = app.clone();
     let window = WebviewWindowBuilder::new(app, WARDROBE, WebviewUrl::External(parsed))
-        .title("Wardrobe")
+        .title(APP_NAME)
         .inner_size(1280.0, 860.0)
         .min_inner_size(380.0, 560.0)
         .center()
@@ -127,7 +143,7 @@ pub fn open_control_at(app: &AppHandle, section: Option<&str>) -> Result<(), Str
         None => "index.html".into(),
     };
     let window = WebviewWindowBuilder::new(app, CONTROL, WebviewUrl::App(page.into()))
-        .title("Wardrobe Settings")
+        .title(format!("{APP_NAME} Settings"))
         // Wide enough for the section rail plus one column of settings.
         .inner_size(780.0, 720.0)
         .min_inner_size(600.0, 480.0)
@@ -172,9 +188,16 @@ pub struct Tray<R: Runtime> {
     pub updates: MenuItem<R>,
 }
 
+/// The name in window titles and the tray: the testing build says so.
+pub const APP_NAME: &str = if cfg!(feature = "dev-channel") {
+    "Wardrobe Dev"
+} else {
+    "Wardrobe"
+};
+
 pub fn build_tray(app: &AppHandle) -> tauri::Result<Tray<Wry>> {
-    let status = MenuItem::with_id(app, "status", "Wardrobe: Starting…", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, MENU_OPEN, "Open Wardrobe", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, "status", format!("{APP_NAME}: Starting…"), false, None::<&str>)?;
+    let open = MenuItem::with_id(app, MENU_OPEN, format!("Open {APP_NAME}"), true, None::<&str>)?;
     let browser = MenuItem::with_id(app, MENU_BROWSER, "Open in browser", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?;
     // "Check for updates…", or "Update to vX.Y.Z…" once one is available.
@@ -194,7 +217,7 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<Tray<Wry>> {
         ],
     )?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Wardrobe")
+        .tooltip(APP_NAME)
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -243,7 +266,7 @@ pub fn update_tray_updates(app: &AppHandle, status: &UpdateStatus) {
 
 /// Updates the tray status line and tooltip.
 pub fn update_tray(app: &AppHandle, state: &ServerState) {
-    let label = format!("Wardrobe: {}", state.label());
+    let label = format!("{APP_NAME}: {}", state.label());
     if let Some(tray) = app.try_state::<Tray<Wry>>() {
         let _ = tray.status.set_text(&label);
     }
@@ -254,6 +277,17 @@ pub fn update_tray(app: &AppHandle, state: &ServerState) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn section_links_are_an_allowlist() {
+        assert_eq!(wardrobe_section_url(5183, None).as_deref(), Some("http://localhost:5183/"));
+        assert_eq!(
+            wardrobe_section_url(5183, Some("cloud-backup")).as_deref(),
+            Some("http://localhost:5183/?settings=archive&provider=r2")
+        );
+        assert_eq!(wardrobe_section_url(5183, Some("../evil")), None);
+    }
+
     use super::*;
 
     #[test]

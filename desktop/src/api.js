@@ -7,7 +7,8 @@ export const serverState = () => invoke("server_state");
 export const serverRestart = () => invoke("server_restart");
 export const serverLogs = (limit) => invoke("server_logs", { limit });
 export const serverHealth = () => invoke("server_health");
-export const openWardrobe = () => invoke("open_wardrobe");
+/** `section`: optional, "cloud-backup" opens Settings › Cloud backup › Cloudflare R2 in the web UI. */
+export const openWardrobe = (section) => invoke("open_wardrobe", section ? { section } : {});
 export const openInBrowser = () => invoke("open_in_browser");
 export const getConfig = () => invoke("get_config");
 export const setConfig = (patch) => invoke("set_config", { patch });
@@ -23,7 +24,14 @@ export const cacheClearModels = () => invoke("cache_clear_models");
 export const pickDirectory = (title, start) => invoke("pick_directory", { title: title ?? null, start: start ?? null });
 /** `location`: "data" | "cache" | "logs" | "config". */
 export const revealLocation = (location) => invoke("reveal_location", { location });
-/** `topic`: "google-drive" | "releases" | "remote-access" | "tailscale-download" | "tailscale-dns". */
+/** Cloudflare R2: the credential pair goes to the keychain in one call (one restart). */
+export const r2SetCredentials = (accessKeyId, secretAccessKey) => invoke("r2_set_credentials", { accessKeyId, secretAccessKey });
+export const r2ClearCredentials = () => invoke("r2_clear_credentials");
+/** The running server's R2 status envelope, or null when it does not answer. */
+export const r2Status = () => invoke("r2_status");
+/** `{ verification }` or `{ error: { code, message, retryable } }`; rejects on a transport problem. */
+export const r2Verify = () => invoke("r2_verify");
+/** `topic`: "google-drive" | "cloudflare-r2" | "releases" | "remote-access" | "tailscale-download" | "tailscale-dns". */
 export const openHelp = (topic) => invoke("open_help", { topic });
 export const updateState = () => invoke("update_state");
 export const updateCheck = () => invoke("update_check");

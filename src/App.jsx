@@ -23,6 +23,7 @@ import { Onboarding, RESUME_KEY as ONBOARDING_RESUME_KEY, SWITCHED_KEY as PROVID
 import { resolveOutfitPieces } from "../shared/wardrobe-model.mjs";
 import { ensureBrowserStateReady, refreshBrowserState, updateBrowserState, useBrowserState } from "./browser-state.js";
 import { SettingsModal } from "./settings-modal.jsx";
+import { R2_SETTINGS_RESUME_KEY } from "./cloudflare-r2-storage.js";
 
 const EMPTY_OUTFIT_INDEX = { outfits: {}, byItem: {} };
 const VIEW_TITLES = {
@@ -86,6 +87,8 @@ export function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   // Which Settings tab is open ("ai" | "archive"), or null when Settings is closed.
   const [settingsTab, setSettingsTab] = useState(null);
+  // `{ provider, action }` for Settings › Cloud backup, from a link or a shortcut.
+  const [archiveRequest, setArchiveRequest] = useState(null);
   const [settingsReturnToWizard, setSettingsReturnToWizard] = useState(false);
   const [archiveMaintenanceActive, setArchiveMaintenanceActive] = useState(false);
   const [showInspoImporter, setShowInspoImporter] = useState(false);
@@ -169,6 +172,32 @@ export function App() {
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
     setShowOnboarding(false);
     setSettingsReturnToWizard(false);
+    setSettingsTab("archive");
+  }, []);
+
+  // The desktop control panel opens the main window on Settings › Cloud
+  // backup › R2 with `?settings=archive&provider=r2` (consumed like googleDrive).
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("settings") !== "archive") return;
+    const provider = url.searchParams.get("provider");
+    url.searchParams.delete("settings");
+    url.searchParams.delete("provider");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    setShowOnboarding(false);
+    setSettingsReturnToWizard(false);
+    if (provider === "r2" || provider === "drive") setArchiveRequest({ provider });
+    setSettingsTab("archive");
+  }, []);
+
+  // A Cloudflare R2 save rewrote .env and Vite reloaded the page: reopen
+  // Settings on the Cloud backup tab (the modal picks the R2 panel and its
+  // controller resumes the connection test from the same flag, read earlier).
+  useEffect(() => {
+    let resume = null;
+    try { resume = sessionStorage.getItem(R2_SETTINGS_RESUME_KEY); sessionStorage.removeItem(R2_SETTINGS_RESUME_KEY); } catch { resume = null; }
+    if (!resume) return;
+    setShowOnboarding(false);
     setSettingsTab("archive");
   }, []);
 
@@ -465,6 +494,20 @@ export function App() {
     setSettingsTab("archive");
   }, []);
 
+  const openArchiveProvider = useCallback((provider) => {
+    setSettingsReturnToWizard(false);
+    setShowOnboarding(false);
+    setArchiveRequest({ provider });
+    setSettingsTab("archive");
+  }, []);
+
+  // Onboarding: "Ho già un backup su Cloudflare R2" opens the R2 restore preview (no AI key needed).
+  const restoreFromR2 = useCallback(() => {
+    setSettingsReturnToWizard(true);
+    setArchiveRequest({ provider: "r2", action: "restore-preview" });
+    setSettingsTab("archive");
+  }, []);
+
   const closeSettings = useCallback(() => {
     setSettingsTab(null);
     setShowOnboarding(settingsReturnToWizard);
@@ -726,6 +769,7 @@ export function App() {
           onModeChange={setAiMode}
           onClose={dismissOnboarding}
           onOpenStorage={openArchiveFromWizard}
+          onRestoreFromR2={restoreFromR2}
           active={showOnboarding && !settingsTab}
         />
       )}
@@ -740,6 +784,8 @@ export function App() {
         onAiModeChange={setAiMode}
         onArchiveChanged={onArchiveChanged}
         onMaintenanceChange={onArchiveMaintenanceChange}
+        providerRequest={archiveRequest}
+        onOpenArchive={openArchiveProvider}
       />
     </div>
   );

@@ -80,6 +80,21 @@ write is git-ignored.
 Not named `prepare` on purpose: npm runs a script called `prepare` on every
 `npm install`, and this one downloads Node and builds the whole app.
 
+### Testing build ("Wardrobe Dev")
+
+```bash
+npm run prepare:app
+npm run tauri build -- --config src-tauri/tauri.dev.conf.json --features dev-channel
+```
+
+Installs next to production as a separate app: its own name, identifier
+(`app.wardrobe.desktop.dev`, so its own data, config and cache directories),
+icon (`src-tauri/icons-dev/`, black with an amber DEV chip; `icon.svg` is the
+source), keychain service (`wardrobe-dev`), and default port (`5183`). It has no
+updater endpoints and never checks for updates on its own. Both flags are
+needed: the config renames and re-icons the app, the `dev-channel` Cargo
+feature changes the keychain service, port, window titles and update checks.
+
 ## Changing the Node version
 
 Edit `node-version.txt` (one line, for example `24.22.3`) and run
@@ -95,13 +110,14 @@ used for CI or development.
   keychain. The inherited environment (on Windows it includes the user
   variables of `HKCU\Environment`, also those set with `setx`) is passed on
   without any configuration: every `OPENAI_*`, `OPENROUTER_*`, `GEMINI_*`
-  (including the legacy `GEMINI_API_KEY`), `MINIMAX_*`, `GOOGLE_DRIVE_*` and
-  `WARDROBE_*` variable, `AI_PROVIDER`, `NODE_OPTIONS`, `NODE_ENV` and
+  (including the legacy `GEMINI_API_KEY`), `MINIMAX_*`, `GOOGLE_DRIVE_*`,
+  `CLOUDFLARE_R2_*` and `WARDROBE_*` variable, `AI_PROVIDER`, `NODE_OPTIONS`, `NODE_ENV` and
   `NODE_PATH` are dropped (`is_stripped_env_key` in `src/sidecar.rs`;
   case-insensitive on Windows). Then come `WARDROBE_MANAGED_CONFIG=1`, the
   non-secret overrides (which can set any non-secret value again), the Google
-  Drive values from the panel, `AI_PROVIDER` (when set in the panel) and every
-  stored secret. The app counts as configured only when the keychain holds a
+  Drive values from the panel, the Cloudflare R2 values from the panel (only
+  when an R2 value or the R2 credential pair is stored), `AI_PROVIDER` (when
+  set in the panel) and every stored secret. The app counts as configured only when the keychain holds a
   key for the provider chosen in the panel (`openai` when none is chosen).
 - Ready when the server prints `READY` or `/api/health` answers (polled every
   250 ms), within 30 s. Otherwise the process is killed and the state is Failed.
@@ -153,7 +169,7 @@ the data directory and (Feature 04) the keychain entries are keyed on it.
 | Settings (`config.json`) | `~/Library/Application Support/app.wardrobe.desktop/config.json` | `%APPDATA%\app.wardrobe.desktop\config.json` |
 | Logs | `~/Library/Logs/app.wardrobe.desktop` | `%LOCALAPPDATA%\app.wardrobe.desktop\logs` |
 | Window size and position | `.window-state.json` next to `config.json` | same |
-| API keys, Drive client secret | Keychain, service `wardrobe (app.wardrobe.desktop)`, one item per name | Credential Manager, generic credentials `<NAME>.wardrobe` |
+| API keys, Drive client secret, R2 credential pair | Keychain, service `wardrobe (app.wardrobe.desktop)`, one item per name | Credential Manager, generic credentials `<NAME>.wardrobe` |
 | WebView data | managed by WKWebView | `%LOCALAPPDATA%\app.wardrobe.desktop\EBWebView` |
 
 On Windows the default cache directory is the same folder as the logs and the
@@ -163,17 +179,33 @@ The installed bundle is never written to.
 ## Control panel
 
 The control window (tray › Settings…) has the sections Status (server, updates,
-folders and log), General and AI provider, then Storage and Google Drive, then
-Remote access. It replaces `.env` editing:
+folders and log), General and AI provider, then Storage, Google Drive and
+Cloudflare R2, then Remote access. It replaces `.env` editing:
 
-- API keys and the Google Drive client secret go to the OS keychain and reach
+- API keys, the Google Drive client secret and the Cloudflare R2 Access Key
+  ID and Secret Access Key go to the OS keychain and reach
   the server only as environment variables. The panel only ever sees
   "Set, ends with …ab12".
 - Provider, non-secret overrides (`KEY=value` lines), port, data directory,
-  Drive client ID / redirect URI / folder ID and the general options are in
+  Drive client ID / redirect URI / folder ID, the R2 account ID / jurisdiction /
+  bucket / prefix (`cloudflare_r2`) and the general options are in
   `config.json`.
 - Every change that affects the server restarts it; the Wardrobe window
   reloads when it is back.
+- **Cloudflare R2** stores the destination in `config.json` and the credential
+  pair in the keychain. The pair is saved with `r2_set_credentials` (both
+  halves validated, one restart; if the second keychain write fails the first
+  is put back) and removed with `r2_clear_credentials`. Pasting the S3
+  endpoint into the account ID field fills the account ID and the jurisdiction.
+  **Test connection** asks the running server (`r2_verify` →
+  `POST /api/cloudflare-r2/verify` on `127.0.0.1`, empty body): the keys never
+  travel over HTTP. Its error codes are shown in English. The endpoint can be
+  pointed at a local S3 emulator with the `CLOUDFLARE_R2_ENDPOINT` override;
+  the other `CLOUDFLARE_R2_*` names are refused as overrides. Backup mode, sync
+  and restore stay in the web app's Settings › Cloud backup. The testing build
+  has its own keychain entries and suggests the prefix `wardrobe-dev`: never
+  point both builds at the same bucket and prefix. Guide:
+  [docs/cloudflare-r2-operations.md](../docs/cloudflare-r2-operations.md).
 - **Import existing data…** runs `import-data` (Feature 02) with the sidecar's
   Node while the server is stopped, then starts it again.
 - **Remote access** drives `tailscale serve --bg --https=443
@@ -182,6 +214,34 @@ Remote access. It replaces `.env` editing:
   through the tailnet. User guide: [docs/tailscale-remote-access.md](../docs/tailscale-remote-access.md).
   `WARDROBE_DESKTOP_TAILSCALE=<path>` overrides where the Tailscale CLI is
   looked for.
+
+### Cloud backup (Cloudflare R2)
+
+The Status screen has a **Cloud backup** row: `Up to date · last backup 10:15`,
+`Uploading · 120/450 files · 85.3/312.0 MB · 2.4 MB/s`, `Restoring…`,
+`Paused: another computer updated the backup`, `Offline: changes are kept on
+this computer`. It reads `r2_status` (the server's `GET
+/api/cloudflare-r2/status`, filtered) every 2 s while something transfers and
+every 15 s otherwise, never while the panel is hidden. **Open in Wardrobe**
+opens the main window on Settings › Cloud backup › Cloudflare R2
+(`open_wardrobe` with `section: "cloud-backup"`, i.e.
+`?settings=archive&provider=r2`). The panel has no sync or restore action:
+activation, conflicts and restore confirmations live only in the web UI.
+
+- The private sync state is in `<app data>/data/.cloudflare-r2/` (sync state,
+  multipart sessions, restore journal). **Import existing data…** never copies
+  it, and it must not be deleted while a restore runs.
+- On a new computer: enter the credentials in the panel, then **Open in
+  Wardrobe** › **Ripristina da Cloudflare R2** (or the welcome screen's **Ho già
+  un backup su Cloudflare R2**). The sync turns on by itself after the restore.
+- **Install and restart** is disabled while a restore downloads or swaps the
+  archive ("A restore is in progress. Install the update when it finishes.").
+  An upload does not block an update: its multipart resumes after the restart,
+  as it does after every configuration save (each save restarts the sidecar).
+- The testing build (`dev-channel`) must use a different prefix from the
+  production app: one installation writes a destination, and two builds on
+  the same prefix keep pausing each other in `conflict`.
+- No taskbar/Dock progress: skipped (see docs/cloudflare-r2-feature-06.md).
 
 On macOS, an unsigned build changes its signature with every update, so the
 Keychain asks "Wardrobe wants to use your confidential information" once per
