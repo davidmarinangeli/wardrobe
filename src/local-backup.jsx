@@ -1,21 +1,36 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { DownloadSimple, SpinnerGap } from "@phosphor-icons/react";
-import { createLocalBackupController, formatArchiveSummary, formatBackupBytes } from "./local-backup.js";
+import { DownloadSimple, SpinnerGap, UploadSimple } from "@phosphor-icons/react";
+import {
+  createLocalBackupController, formatArchiveSummary, formatBackupBytes, formatImportDate, importGroupLabel, importGroupReason, presentLocalBackupError,
+} from "./local-backup.js";
 import "./local-backup.css";
 
 /**
  * Settings › Local backup. Mounted only while its tab is shown: the
- * controller starts with the panel and stops with it (nothing runs in the
- * background; the browser owns the download once it starts).
+ * controller starts with the panel and stops with it. The browser owns a
+ * download once it starts; an import, once confirmed, runs on the server
+ * and its outcome is shown again when the tab reopens.
+ * `onArchiveChanged` reloads the app's data after an import;
+ * `onMaintenanceChange(active, error)` lets the rest of the app wait.
  */
-export function useLocalBackup() {
+export function useLocalBackup({ onArchiveChanged, onMaintenanceChange } = {}) {
+  const callbacks = useRef({ onArchiveChanged, onMaintenanceChange });
+  callbacks.current = { onArchiveChanged, onMaintenanceChange };
   const controllerRef = useRef(null);
-  if (!controllerRef.current) controllerRef.current = createLocalBackupController();
+  if (!controllerRef.current) {
+    controllerRef.current = createLocalBackupController({
+      onArchiveChanged: () => callbacks.current.onArchiveChanged?.(),
+      onMaintenanceChange: (active, error) => callbacks.current.onMaintenanceChange?.(active, error),
+    });
+  }
   const controller = controllerRef.current;
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   useEffect(() => {
     void controller.start();
-    return () => controller.stop();
+    return () => {
+      controller.stop();
+      callbacks.current.onMaintenanceChange?.(false, null);
+    };
   }, [controller]);
   return { controller, snapshot };
 }
@@ -102,13 +117,203 @@ function ExportCard({ controller, snapshot }) {
   );
 }
 
-/**
- * "Ripristina da un backup": informative in this version (the command line
- * import). docs/local-backup-feature-06.md replaces it with the web import,
- * which is why it is a component of its own.
- */
-export function LocalBackupRestoreInfo() {
+const STAGE_LABELS = {
+  uploading: "Il server riceve il file…",
+  extracting: "Estraggo e verifico i file del backup…",
+  verifying: "Verifico l’archivio del backup…",
+  swapping: "Sostituisco l’archivio…",
+  applying_settings: "Applico le impostazioni…",
+};
+
+const DECISION_COPY = {
+  to_empty: "Su questo computer non ci sono dati: l’archivio del backup prenderà il loro posto.",
+  equivalent: "Il backup contiene gli stessi capi, outfit e foto di questo computer.",
+  different: "Il backup e questo computer contengono archivi diversi.",
+  local_invalid: "L’archivio su questo computer è danneggiato o incompleto: il backup lo sostituirà.",
+};
+
+const BLOCKER_COPY = {
+  drive_sync_active: "La sincronizzazione con Google Drive è attiva e Drive non ha un modo per riprenderla dopo una pausa: disattivala (o completa il passaggio a Cloudflare R2) da Cloud backup › Google Drive, poi torna qui.",
+  import_jobs_pending: "Ci sono import di capi in revisione: completali o annullali prima di ripristinare il backup.",
+  sync_restore_pending: "Un ripristino da Cloudflare R2 è in corso o in attesa: concludilo o abbandonalo da Cloud backup.",
+  archive_maintenance: "L’archivio è in manutenzione: riprova tra poco.",
+  recovery_required: "Un’operazione precedente sull’archivio non si è chiusa correttamente: riavvia Wardrobe.",
+};
+
+const AI_MODE_LABELS = { prod: "PROD", test: "TEST" };
+
+function Progress({ label, loaded = null, total = null }) {
+  const known = Number.isFinite(loaded) && Number.isFinite(total) && total > 0;
+  return (
+    <div className="r2-transfer">
+      {known
+        ? <progress aria-label={label} max={total} value={Math.min(loaded, total)} aria-valuetext={`${formatBackupBytes(loaded)} di ${formatBackupBytes(total)}`} />
+        : <progress aria-label={label} />}
+      <p className="r2-transfer__line">{label}{known ? ` · ${formatBackupBytes(loaded)} di ${formatBackupBytes(total)}` : ""}</p>
+    </div>
+  );
+}
+
+/** An error from the controller (already presented) or from the import status (as the server sent it). */
+function ImportError({ error }) {
+  if (!error) return null;
+  return <ExportError error={Array.isArray(error.problems) ? error : presentLocalBackupError(error)} />;
+}
+
+/** The preview of an uploaded backup and the user's choice. */
+function ImportPreview({ controller, snapshot, current }) {
   const id = useId();
+  const preview = current.preview;
+  const [replace, setReplace] = useState(false);
+  const [groups, setGroups] = useState([]);
+  const [passphrase, setPassphrase] = useState("");
+  const busy = snapshot.importBusy;
+  const backupGroups = preview.settings?.groups || [];
+  const chosen = groups.filter((group) => backupGroups.some((item) => item.id === group && item.available));
+  const needsPassphrase = backupGroups.some((item) => chosen.includes(item.id) && item.secretNames.length > 0);
+  const driveBlocked = preview.blockers.includes("drive_sync_active");
+  const blocked = Boolean(busy) || driveBlocked || (preview.local.populated && !replace) || (needsPassphrase && !passphrase);
+
+  // A refused passphrase is typed again; a new preview (new token) resets nothing else.
+  useEffect(() => { if (snapshot.importError?.code === "passphrase_invalid") setPassphrase(""); }, [snapshot.importError]);
+
+  const toggle = (group, on) => setGroups((list) => (on ? [...new Set([...list, group])] : list.filter((item) => item !== group)));
+  const submit = async () => {
+    const sent = await controller.confirmImport({ replaceConfirmed: replace, groups: chosen, passphrase: needsPassphrase ? passphrase : null });
+    if (sent) setPassphrase("");
+  };
+
+  return (
+    <div className="drive-preview local-backup-preview" role="group" aria-labelledby={`${id}-title`}>
+      <strong id={`${id}-title`}>Anteprima del backup</strong>
+      <dl className="local-backup-facts">
+        <div><dt>Creato</dt><dd>{formatImportDate(preview.backup.createdAt) || "—"} · Wardrobe {preview.backup.appVersion} ({preview.backup.source})</dd></div>
+        <div><dt>Nel backup</dt><dd>{formatArchiveSummary(preview.backup)}{preview.backup.aiMode ? ` · modalità AI ${AI_MODE_LABELS[preview.backup.aiMode] || preview.backup.aiMode}` : ""}</dd></div>
+        <div><dt>Su questo computer</dt><dd>{preview.local.populated ? formatArchiveSummary(preview.local) : "nessun dato"}</dd></div>
+      </dl>
+      <p>{DECISION_COPY[preview.decision] || DECISION_COPY.different}</p>
+
+      {preview.blockers.map((code) => <p key={code} className="drive-alert" role="status">{BLOCKER_COPY[code] || code}</p>)}
+      {preview.sync.r2Enabled && (
+        <p className="drive-hint">
+          La sincronizzazione con Cloudflare R2 verrà messa in pausa: dopo l’import sceglierai quale copia tenere
+          (Cloud backup › Cloudflare R2).
+        </p>
+      )}
+
+      {preview.settings && (
+        <fieldset className="local-backup-settings" disabled={Boolean(busy)}>
+          <legend>Impostazioni contenute nel backup</legend>
+          <p className="drive-hint">Scegli quali applicare a questa installazione (vengono scritte nel file <code>.env</code> dopo l’import).</p>
+          {backupGroups.map((group) => (
+            <div key={group.id} className="local-backup-group">
+              <label className="local-backup-option">
+                <input type="checkbox" checked={chosen.includes(group.id)} disabled={!group.available} onChange={(event) => toggle(group.id, event.target.checked)} />
+                <span>
+                  {importGroupLabel(group.id)}
+                  {group.blockedReason ? <em className="local-backup-blocked"> — non applicabile: {importGroupReason(group.blockedReason)}</em> : null}
+                </span>
+              </label>
+              <ul className="local-backup-values">
+                {Object.entries(group.config).map(([key, value]) => <li key={key}><code>{key}</code> = <code>{value}</code></li>)}
+                {group.secretNames.map((name) => <li key={name}><code>{name}</code> (segreto, cifrato)</li>)}
+              </ul>
+            </div>
+          ))}
+          {needsPassphrase && (
+            <label className="local-backup-passphrase" htmlFor={`${id}-passphrase`}>
+              <span>Passphrase dei segreti</span>
+              <input id={`${id}-passphrase`} type="password" autoComplete="off" spellCheck={false} value={passphrase} onChange={(event) => setPassphrase(event.target.value)} />
+            </label>
+          )}
+        </fieldset>
+      )}
+
+      {preview.local.populated && (
+        <label className="r2-confirm-check">
+          <input type="checkbox" checked={replace} disabled={Boolean(busy)} onChange={(event) => setReplace(event.target.checked)} />
+          Sostituisci tutto l’archivio su questo computer ({formatArchiveSummary(preview.local)}) con il backup. Quello che c’è solo qui va perso.
+        </label>
+      )}
+
+      <div className="drive-preview__choices">
+        <button type="button" className="secondary-button" disabled={Boolean(busy)} onClick={() => void controller.cancelImport()}>Annulla</button>
+        <button type="button" className="primary-button" disabled={blocked} aria-busy={busy === "confirm"} onClick={() => void submit()}>
+          {busy === "confirm" ? "Avvio l’import…" : "Importa il backup"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ImportOutcome({ controller, snapshot, current }) {
+  const result = current.result;
+  const settings = result?.settings;
+  if (current.stage === "recovery_required") {
+    return <p className="drive-alert" role="status">{current.error?.message || "Un’operazione precedente sull’archivio non si è chiusa correttamente: riavvia Wardrobe."}</p>;
+  }
+  if (current.stage === "failed" && !result) {
+    return (
+      <div className="drive-alert local-backup-error" role="status">
+        <p>{current.error?.message || "L’import non è riuscito. L’archivio su questo computer non è cambiato."}</p>
+        {Array.isArray(current.error?.errors) && current.error.errors.length > 0 && (
+          <ul className="local-backup-problems">{current.error.errors.slice(0, 20).map((line) => <li key={line}>{line}</li>)}</ul>
+        )}
+        <div className="drive-actions"><button type="button" className="secondary-button" disabled={Boolean(snapshot.importBusy)} onClick={() => void controller.cancelImport()}>Chiudi</button></div>
+      </div>
+    );
+  }
+  const committed = result?.outcome === "committed";
+  return (
+    <div className={committed ? "drive-success local-backup-result" : "drive-alert local-backup-result"} role="status">
+      {committed
+        ? <p>Backup importato{result.backup ? `: ${formatArchiveSummary(result.backup)}` : ""}{result.completedAt ? ` · ${formatImportDate(result.completedAt)}` : ""}.</p>
+        : <p>L’import si è interrotto ed è stato annullato: l’archivio su questo computer è quello di prima.</p>}
+      {result?.recoveredAfterCrash && <p>Wardrobe si era chiuso durante l’import: l’operazione è stata completata al riavvio.</p>}
+      {settings && (
+        <ul className="local-backup-values">
+          {settings.applied.map((group) => <li key={`a-${group}`}>{importGroupLabel(group)}: applicate</li>)}
+          {settings.skipped.map((item) => <li key={`s-${item.group}`}>{importGroupLabel(item.group)}: non applicate ({importGroupReason(item.reason)})</li>)}
+          {settings.shadowed.length > 0 && <li>Restano in uso i valori dell’ambiente del processo per: {settings.shadowed.join(", ")}</li>}
+        </ul>
+      )}
+      {committed && (
+        <ul className="local-backup-steps">
+          <li>Le sincronizzazioni cloud non ripartono da sole. Se usavi Cloudflare R2, apri Cloud backup › Cloudflare R2 e scegli quale copia tenere.</li>
+          <li>Per Google Drive, ricollega l’account da Cloud backup › Google Drive se serve.</li>
+        </ul>
+      )}
+      <div className="drive-actions"><button type="button" className="secondary-button" disabled={Boolean(snapshot.importBusy)} onClick={() => void controller.cancelImport()}>Chiudi</button></div>
+    </div>
+  );
+}
+
+/**
+ * "Ripristina da un backup": the web import (docs/local-backup-feature-06.md).
+ * File → upload with progress → server-side extraction and verification →
+ * preview → confirmation → swap → outcome. The command line import stays
+ * documented for a stopped server.
+ */
+export function LocalBackupRestoreCard({ controller, snapshot }) {
+  const id = useId();
+  const inputRef = useRef(null);
+  const [file, setFile] = useState(null);
+  const status = snapshot.status;
+  const current = status?.import || null;
+  const uploading = snapshot.importBusy === "upload";
+  const maintenance = status?.maintenance.active === true;
+  const working = current && ["uploading", "extracting", "verifying", "swapping", "applying_settings"].includes(current.stage);
+  const canUpload = !current || !["uploading", "extracting", "verifying", "ready", "swapping", "applying_settings", "recovery_required"].includes(current.stage);
+
+  const send = async () => {
+    if (!file) return;
+    const accepted = await controller.uploadBackup(file);
+    if (accepted) {
+      setFile(null);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  };
+
   return (
     <section className="local-backup-card" aria-labelledby={`${id}-title`}>
       <div className="drive-section-heading">
@@ -116,24 +321,62 @@ export function LocalBackupRestoreInfo() {
       </div>
       <p>
         Il ripristino <strong>sostituisce tutto l’archivio</strong> di questa installazione con il contenuto del backup:
-        non unisce i due archivi. I dati attuali restano in una cartella <code>data.before-import-…</code> accanto.
+        non unisce i due archivi. Prima vedi un’anteprima e confermi.
       </p>
-      <ol className="local-backup-steps">
-        <li>Ferma Wardrobe (<code>npm run start</code> o <code>npm run dev</code>).</li>
-        <li>
-          Dalla cartella del progetto esegui{" "}
-          <code>node scripts/server.mjs import-data --from &lt;file.zip&gt; --to data --replace</code>
-          {" "}(aggiungi <code>--settings apply</code> per applicare anche le impostazioni del backup).
-        </li>
-        <li>Riavvia Wardrobe. Le sincronizzazioni cloud non ripartono da sole: riattivale da Cloud backup.</li>
-      </ol>
-      <p className="drive-hint">Tutti i passaggi e le opzioni sono in <code>docs/local-backup-operations.md</code>.</p>
+
+      {canUpload && !uploading && (
+        <div className="local-backup-file">
+          <input
+            ref={inputRef}
+            id={`${id}-file`}
+            type="file"
+            accept=".zip,application/zip"
+            disabled={maintenance || Boolean(snapshot.importBusy) || !status}
+            onChange={(event) => setFile(event.target.files?.[0] || null)}
+          />
+          <div className="drive-actions">
+            <button type="button" className="primary-button" disabled={!file || maintenance || Boolean(snapshot.importBusy) || !status} onClick={() => void send()}>
+              <UploadSimple size={14} aria-hidden="true" />
+              Carica il backup
+            </button>
+          </div>
+        </div>
+      )}
+      {uploading && (
+        <>
+          <Progress label="Caricamento del backup" loaded={snapshot.uploadProgress?.loaded ?? null} total={snapshot.uploadProgress?.total ?? null} />
+          <p className="drive-hint">Tieni aperta questa pagina finché il caricamento non finisce.</p>
+        </>
+      )}
+      {working && !uploading && (
+        <>
+          <Progress
+            label={STAGE_LABELS[current.stage] || "Import in corso…"}
+            loaded={current.transfer?.bytes ? current.transfer.doneBytes : null}
+            total={current.transfer?.bytes || null}
+          />
+          {["uploading", "extracting", "verifying"].includes(current.stage) && (
+            <div className="drive-actions"><button type="button" className="secondary-button" disabled={Boolean(snapshot.importBusy)} onClick={() => void controller.cancelImport()}>Annulla</button></div>
+          )}
+          {["swapping", "applying_settings"].includes(current.stage) && <p className="drive-hint">Non chiudere Wardrobe: l’operazione dura pochi istanti.</p>}
+        </>
+      )}
+      {current?.stage === "ready" && current.preview && <ImportPreview key={current.preview.actionToken} controller={controller} snapshot={snapshot} current={current} />}
+      {current?.stage === "ready" && current.error && <ImportError error={current.error} />}
+      {current && ["complete", "failed", "recovery_required"].includes(current.stage) && <ImportOutcome controller={controller} snapshot={snapshot} current={current} />}
+      <div className="local-backup-outcome" aria-live="polite" role="status">
+        <ImportError error={snapshot.importError} />
+      </div>
+      <p className="drive-hint">
+        A server fermo puoi anche usare <code>node scripts/server.mjs import-data --from &lt;file.zip&gt; --to data --replace</code>:
+        tutti i passaggi sono in <code>docs/local-backup-operations.md</code>.
+      </p>
     </section>
   );
 }
 
-export function LocalBackupSettings() {
-  const { controller, snapshot } = useLocalBackup();
+export function LocalBackupSettings({ onArchiveChanged, onMaintenanceChange } = {}) {
+  const { controller, snapshot } = useLocalBackup({ onArchiveChanged, onMaintenanceChange });
   const status = snapshot.status;
   return (
     <div className="drive-settings local-backup" lang="it">
@@ -151,7 +394,7 @@ export function LocalBackupSettings() {
       ) : (
         <>
           <ExportCard controller={controller} snapshot={snapshot} />
-          <LocalBackupRestoreInfo />
+          <LocalBackupRestoreCard controller={controller} snapshot={snapshot} />
         </>
       )}
     </div>

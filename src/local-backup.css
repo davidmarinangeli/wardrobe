@@ -24,3 +24,27 @@
 .local-backup-more { font-size: 12px; }
 
 .local-backup-steps { display: grid; gap: 6px; margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.5; }
+
+/* Web import (docs/local-backup-feature-06.md). */
+.local-backup-file { display: grid; gap: 10px; }
+.local-backup-file input[type="file"] { font-size: 13px; max-width: 100%; }
+.local-backup-card .drive-actions .primary-button svg { flex: none; }
+.local-backup-preview { display: grid; gap: 12px; padding: 15px; }
+.local-backup-preview > p { margin: 0; font-size: 13px; line-height: 1.5; }
+.local-backup-facts { display: grid; gap: 6px; margin: 0; font-size: 13px; }
+.local-backup-facts div { display: grid; grid-template-columns: minmax(0, 9.5em) minmax(0, 1fr); gap: 8px; }
+.local-backup-facts dt { color: var(--ink-soft); }
+.local-backup-facts dd { margin: 0; overflow-wrap: anywhere; }
+.local-backup-settings { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-md); }
+.local-backup-settings legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+.local-backup-settings > p { margin: 0; }
+.local-backup-group { display: grid; gap: 4px; }
+.local-backup-blocked { color: var(--ink-soft); font-style: normal; }
+.local-backup-values { display: grid; gap: 2px; margin: 0; padding-left: 26px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.local-backup-passphrase { display: grid; gap: 5px; font-size: 13px; }
+.local-backup-passphrase input { min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--paper-raised); color: var(--ink); font: inherit; }
+.local-backup-result { display: grid; gap: 8px; }
+.local-backup-result p { margin: 0; }
+@media (max-width: 520px) {
+  .local-backup-facts div { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+}

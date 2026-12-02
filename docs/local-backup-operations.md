@@ -81,15 +81,32 @@ node scripts/server.mjs import-data --from ~/Backups/wardrobe.zip --to data --re
 
 Tray / menu bar icon › **Settings…** › **Storage** › **Import existing data** › **Import backup file…**. The panel shows what the backup holds and its non-secret settings key by key; tick the setting groups to apply (none is ticked by default) and enter the passphrase if a chosen group has keys. The app stops its server, imports, applies the settings to its configuration and keychain, and starts again. Over an existing wardrobe it asks you to confirm **Replace**.
 
-### From the web UI
+### From the web UI (server running)
 
-Not available yet: Settings › Local backup explains the command line steps. The web import is planned in [local-backup-feature-06.md](local-backup-feature-06.md).
+**Settings** (gear) › **Local backup** › **Ripristina da un backup**: pick the `.zip`, **Carica il backup**. The browser uploads it (with its progress) to the server, which extracts and verifies every file into `<data>/.local-backup/import/<id>/` and then deletes the uploaded zip. The card then shows a preview: when and by which Wardrobe version the backup was made, the file counts of the backup and of this computer, the AI mode, the settings it carries (non-secret values in clear, secret names only) with one checkbox per group (none ticked by default) and a passphrase field when a chosen group has keys. Over an existing wardrobe the box **Sostituisci tutto l’archivio su questo computer** must be ticked. **Importa il backup** then replaces the archive while the server runs.
+
+- **Preconditions**, checked when you confirm and again right before anything moves: no archive maintenance (a cloud restore or a sync swap); no Cloudflare R2 restore running or waiting to be resumed (`sync_restore_pending`); **no Google Drive sync on** (`drive_sync_active`: Drive has no way to resume a paused sync, so turn it off, or finish moving to Cloudflare R2, first); **no garment imports still in review** (`import_jobs_pending`: those reference originals the import would remove; finish or discard them first); not the desktop app (`managed_by_desktop`, use its control panel); enough free space for a rollback copy of the current archive.
+- The confirmation is bound to the preview: it expires after 10 minutes and works once; if the archive on this computer changed after the preview (`local_changed_after_preview`) nothing is moved, the card shows a new preview and you confirm again (the verified files are reused).
+- The swap is transactional (the same journal as the cloud restores): a verified rollback copy, one rename per file with a journal record, validation, then the commit. An error before the commit puts the previous archive back byte for byte. If Wardrobe is killed during the swap, the next start (or any command that writes the archive, such as `bulk-import`) finishes or rolls back the import before anything else; the card then shows the outcome with "Wardrobe si era chiuso durante l’import" and the settings as not applied.
+- **Cloudflare R2**: before the swap the sync is paused with the reason "local import" (persisted, so it survives a crash) and it stays paused after the import. **Cloud backup › Cloudflare R2** shows "In pausa dopo un import locale" with **Rivedi e scegli**, which opens the usual activation preview: keep this computer (publishes the imported archive) or the R2 copy (restores it). An import that fails before the swap puts the sync back as it was.
+- **Settings** are read (and the passphrase verified: a wrong one changes nothing) before the swap, and written to `<root>/.env` only after the commit. A group whose sync is on is skipped: `cloudflare-r2` while the R2 sync is enabled, `google-drive` while Drive is connected. Under `npm run dev` the `.env` write restarts Vite; the outcome is kept in `<data>/.local-backup/import/last-result.json` (never values) and the card shows it again until you close it.
+- Shutting the server down stops an upload or an extraction (the partial files are removed); a swap in progress is never interrupted, the shutdown waits for it.
+- No resume of an interrupted upload: start again.
+
+HTTP API (same origin only, `409 managed_by_desktop` in the desktop app):
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `PUT /api/local-backup/import/upload` | the zip (`Content-Type: application/zip` or `application/octet-stream`, `Content-Length` required) | `202 { importId, stage }`; extraction continues in the background |
+| `GET /api/local-backup/status` | | `import`: `null` or `{ stage, importId, transfer, preview, result, error }`, stages `uploading`, `extracting`, `verifying`, `ready`, `swapping`, `applying_settings`, `complete`, `failed`, `recovery_required` |
+| `POST /api/local-backup/import/confirm` | `{ importId, actionToken, replaceConfirmed, settings: null \| { groups, passphrase } }` | `202 { status: "running", importId }` |
+| `POST /api/local-backup/import/cancel` | `{ importId? }` | `{ status: "cancelled" \| "dismissed" \| "idle" }`: drops a staging up to the preview, or dismisses the last outcome |
 
 ## 5. After an import
 
-- **No cloud sync restarts on its own.** The sync state stayed with the previous data in `<data>.before-import-…`, so: reconnect Google Drive if you use it, and in **Cloud backup › Cloudflare R2** turn on **Locale + Cloudflare R2** again; its preview lets you choose which copy (local or R2) to keep. This protects the only R2 snapshot from being overwritten by an older backup.
+- **No cloud sync restarts on its own.** After a command line or desktop import the sync state stayed with the previous data in `<data>.before-import-…`, so: reconnect Google Drive if you use it, and in **Cloud backup › Cloudflare R2** turn on **Locale + Cloudflare R2** again; its preview lets you choose which copy (local or R2) to keep. After a web import the R2 sync is paused ("In pausa dopo un import locale") and **Rivedi e scegli** opens the same preview. This protects the only R2 snapshot from being overwritten by an older backup.
 - The **AI mode** (TEST/PROD) comes from the backup (`ai-mode.json` is part of the archive); check it in Settings › AI.
-- Under `npm run dev` a `.env` written by `--settings apply` is picked up at the next start; restart `npm run start` too.
+- Under `npm run dev` a `.env` written by `--settings apply` is picked up at the next start; restart `npm run start` too. (The web import reloads the settings of `npm run start` in place, and Vite restarts on its own.)
 
 ## 6. Disk space
 
@@ -98,6 +115,7 @@ Not available yet: Settings › Local backup explains the command line steps. Th
 | Export to a file | S plus a margin of 5% (at least 64 MiB) on the destination's volume. The hard links take no space. |
 | Export from the web | About nothing on the server: the zip is streamed. |
 | Import (command line, desktop) | S plus the margin on the target's volume. The previous data is renamed, not copied. |
+| Import from the web | The upload (S) and its extraction (S) side by side until the zip is deleted, then a rollback copy of the current archive (L) during the swap: at most `max(2S, S + L)` plus the margin, on the data folder's volume. |
 
 The commands check the free space first and fail with `insufficient_space` (`requiredBytes`, `availableBytes`) before writing anything.
 
@@ -123,4 +141,4 @@ wardrobe-backup-20261202-101500.zip
 
 To restore without the import command, unzip the file, stop Wardrobe, and use the `data/` folder as your data folder (or `node scripts/server.mjs import-data --from <unzipped>/data --to data`). Without the import command nothing verifies the hashes and the archive generation is not raised, so open tabs may need a reload.
 
-The encrypted secrets can only be read by `import-data --settings apply`, `backup-inspect --passphrase-stdin` and the desktop app.
+The encrypted secrets can only be read by `import-data --settings apply`, `backup-inspect --passphrase-stdin`, the web import (Settings › Local backup, which writes them to `.env` and never sends them back) and the desktop app.

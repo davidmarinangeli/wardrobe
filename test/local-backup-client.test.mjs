@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  CHECK_ROUTE, createLocalBackupController, formatArchiveSummary, formatBackupBytes, LOCAL_BACKUP_STATUS_ERROR,
-  localBackupDownloadUrl, presentLocalBackupError, STATUS_ROUTE,
+  CANCEL_ROUTE, CHECK_ROUTE, CONFIRM_ROUTE, createLocalBackupController, formatArchiveSummary, formatBackupBytes, LOCAL_BACKUP_STATUS_ERROR,
+  localBackupDownloadUrl, presentLocalBackupError, STATUS_ROUTE, UPLOAD_ROUTE,
 } from "../src/local-backup.js";
 
 const STATUS = { managed: false, archive: { files: 3120, bytes: 2_147_483_648 }, export: { running: false }, import: null, maintenance: { active: false } };
@@ -168,4 +168,100 @@ test("a response arriving after stop() is dropped", async () => {
   release();
   assert.equal(await pending, false);
   assert.deepEqual(downloads, [], "no download after the panel closed");
+});
+
+// ---------------------------------------------------------------- web import (Feature 06)
+
+const PREVIEW = {
+  actionToken: "token-1", expiresInMs: 600_000,
+  backup: { backupId: "b", createdAt: "2026-12-01T10:00:00.000Z", appVersion: "0.2.0", source: "web", files: 10, bytes: 1000, aiMode: "prod" },
+  local: { valid: true, populated: true, files: 5, bytes: 500 },
+  decision: "different",
+  settings: { config: { AI_PROVIDER: "openai" }, secretNames: ["OPENAI_API_KEY"], invalid: [], groups: [{ id: "ai", available: true, blockedReason: null, config: { AI_PROVIDER: "openai" }, secretNames: ["OPENAI_API_KEY"] }] },
+  sync: { r2Enabled: true, driveEnabled: false, driveLinked: false },
+  jobsPending: 0, blockers: [],
+};
+
+test("import: upload with progress, preview, confirmation without keeping the passphrase, one archive reload", async () => {
+  let stage = null;
+  const server = fakeServer({
+    [STATUS_ROUTE]: () => response(200, {
+      ...STATUS,
+      maintenance: { active: stage === "swapping" },
+      import: stage === null ? null
+        : stage === "ready" ? { stage, importId: "imp-1", transfer: null, preview: PREVIEW, result: null, error: null }
+          : stage === "complete" ? { stage, importId: "imp-1", transfer: null, preview: null, result: { outcome: "committed", importId: "imp-1", settings: { applied: ["ai"], skipped: [], shadowed: [] } }, error: null }
+            : { stage, importId: "imp-1", transfer: null, preview: null, result: null, error: null },
+    }),
+    [CONFIRM_ROUTE]: () => { stage = "swapping"; return response(202, { status: "running", importId: "imp-1" }); },
+  });
+  const uploads = [];
+  const reloads = [];
+  const maintenance = [];
+  const { controller, timers } = controllerFor(server, {
+    uploadFile: async ({ url, file, onProgress }) => {
+      uploads.push({ url, name: file.name });
+      onProgress({ loaded: 50, total: 100 });
+      stage = "extracting";
+      return { ok: true, status: 202, body: { importId: "imp-1", stage: "extracting" } };
+    },
+    onArchiveChanged: () => reloads.push(Date.now()),
+    onMaintenanceChange: (active) => maintenance.push(active),
+  });
+  await controller.start();
+  const progress = [];
+  controller.subscribe(() => { const value = controller.getSnapshot().uploadProgress; if (value) progress.push(value.loaded); });
+  assert.equal(await controller.uploadBackup({ name: "backup.zip", size: 100 }), true);
+  assert.deepEqual(uploads, [{ url: UPLOAD_ROUTE, name: "backup.zip" }]);
+  assert.ok(progress.includes(50));
+  await controller.refresh();
+  assert.equal(timers.at(-1), 1_000, "fast polling while the server extracts");
+
+  stage = "ready";
+  await controller.refresh();
+  assert.equal(controller.getSnapshot().status.import.preview.actionToken, "token-1");
+  assert.equal(timers.at(-1), 15_000);
+  assert.equal(await controller.confirmImport({ replaceConfirmed: true, groups: ["ai"], passphrase: "correct horse battery staple" }), true);
+  const sent = JSON.parse(server.calls.find((call) => call.path === CONFIRM_ROUTE).body);
+  assert.deepEqual(sent, { importId: "imp-1", actionToken: "token-1", replaceConfirmed: true, settings: { groups: ["ai"], passphrase: "correct horse battery staple" } });
+  assert.equal(JSON.stringify(controller.getSnapshot()).includes("correct horse"), false, "the passphrase is not kept");
+  await controller.refresh();
+  assert.ok(maintenance.includes(true), "maintenance reported to the app");
+
+  stage = "complete";
+  await controller.refresh();
+  await controller.refresh();
+  assert.equal(reloads.length, 1, "one reload after the import");
+  assert.equal(maintenance.at(-1), false);
+  controller.stop();
+});
+
+test("import: refused upload and wrong passphrase are shown; cancel sends the import id", async () => {
+  const server = fakeServer({
+    [STATUS_ROUTE]: () => response(200, { ...STATUS, import: { stage: "ready", importId: "imp-2", transfer: null, preview: PREVIEW, result: null, error: null } }),
+    [CONFIRM_ROUTE]: () => response(400, { error: { code: "passphrase_invalid", message: "Passphrase errata.", retryable: false } }),
+    [CANCEL_ROUTE]: () => response(200, { status: "cancelled" }),
+  });
+  const { controller } = controllerFor(server, { uploadFile: async () => response(409, { error: { code: "import_running" } }) });
+  await controller.start();
+  assert.equal(await controller.uploadBackup({ name: "b.zip", size: 1 }), false, "no new upload while a preview is open");
+  assert.equal(await controller.confirmImport({ replaceConfirmed: true, groups: ["ai"], passphrase: "nope nope nope" }), false);
+  assert.equal(controller.getSnapshot().importError.code, "passphrase_invalid");
+  assert.equal(controller.getSnapshot().importError.message, "Passphrase errata.");
+  assert.equal(await controller.cancelImport(), true);
+  assert.deepEqual(JSON.parse(server.calls.find((call) => call.path === CANCEL_ROUTE).body), { importId: "imp-2" });
+  controller.stop();
+
+  const idle = fakeServer({ [STATUS_ROUTE]: () => response(200, STATUS) });
+  const { controller: other } = controllerFor(idle, { uploadFile: async () => ({ ok: false, status: 400, body: { error: { code: "backup_invalid", message: "Il file non è un backup Wardrobe valido o è danneggiato.", errors: ["missing entry: backup.json"] } } }) });
+  await other.start();
+  assert.equal(await other.uploadBackup({ name: "x.zip", size: 1 }), false);
+  assert.equal(other.getSnapshot().importError.code, "backup_invalid");
+  assert.deepEqual(other.getSnapshot().importError.problems, ["missing entry: backup.json"]);
+  const offline = controllerFor(idle, { uploadFile: async () => { throw new TypeError("network"); } }).controller;
+  await offline.start();
+  assert.equal(await offline.uploadBackup({ name: "x.zip", size: 1 }), false);
+  assert.equal(offline.getSnapshot().importError.code, "upload_failed");
+  other.stop();
+  offline.stop();
 });

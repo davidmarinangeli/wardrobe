@@ -51,9 +51,15 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
   const { controller, snapshot } = useGoogleDriveStorage({ onArchiveChanged, onMaintenanceChange: onDriveMaintenance });
   const { controller: r2Controller, snapshot: r2Snapshot } = useCloudflareR2Storage({ onArchiveChanged });
   const r2Maintenance = r2Snapshot.status?.maintenance || { active: false, error: null };
+  // Third contribution: the web import of a local backup (its tab reports while shown).
+  const [localMaintenance, setLocalMaintenance] = useState({ active: false, error: null });
+  const onLocalMaintenance = useCallback((active, error) => setLocalMaintenance({ active: Boolean(active), error: error || null }), []);
   useEffect(() => {
-    onMaintenanceChange?.(driveMaintenance.active || r2Maintenance.active, driveMaintenance.error || r2Maintenance.error || null);
-  }, [driveMaintenance.active, driveMaintenance.error, r2Maintenance.active, r2Maintenance.error, onMaintenanceChange]);
+    onMaintenanceChange?.(
+      driveMaintenance.active || r2Maintenance.active || localMaintenance.active,
+      driveMaintenance.error || r2Maintenance.error || localMaintenance.error || null,
+    );
+  }, [driveMaintenance.active, driveMaintenance.error, r2Maintenance.active, r2Maintenance.error, localMaintenance.active, localMaintenance.error, onMaintenanceChange]);
   // Desktop app: the Drive values come from its control panel, not .env.
   const managed = useSetupProviders()?.managed === true;
   const status = snapshot.status;
@@ -244,7 +250,7 @@ export function SettingsModal({ open, tab, onTabChange, onClose, aiSetup, aiBadg
 
           <div id="settings-panel-local" role="tabpanel" aria-labelledby="settings-tab-local" hidden={tab !== "local"} lang="it">
             {/* Mounted only while shown: it polls its status only while visible. */}
-            {tab === "local" && <LocalBackupSettings />}
+            {tab === "local" && <LocalBackupSettings onArchiveChanged={onArchiveChanged} onMaintenanceChange={onLocalMaintenance} />}
           </div>
         </ViewerPanel>
       )}

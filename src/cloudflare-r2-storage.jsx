@@ -351,7 +351,12 @@ function backupState(backup, restore) {
   if (!backup?.enabled) return { tone: "off", label: "Disattivato: l’archivio è solo su questo computer." };
   switch (backup.state) {
     case "conflict": return { tone: "warn", label: "In pausa: un altro computer ha aggiornato il backup." };
-    case "paused": return { tone: "warn", label: backup.pausedReason === "target_changed" ? "In pausa: bucket o prefisso sono cambiati." : "In pausa." };
+    case "paused": return {
+      tone: "warn",
+      label: backup.pausedReason === "target_changed" ? "In pausa: bucket o prefisso sono cambiati."
+        : backup.pausedReason === "local_import" ? "In pausa dopo un import locale: scegli quale copia tenere."
+          : "In pausa.",
+    };
     case "scanning": return { tone: "busy", label: "Controllo delle modifiche…" };
     case "syncing": return { tone: "busy", label: "Caricamento in corso" };
     case "publishing": return { tone: "busy", label: "Pubblicazione del backup…" };
@@ -500,6 +505,15 @@ export function CloudflareR2BackupSlot({ controller, snapshot, driveBackupEnable
         <div className="drive-alert" role="status">
           <p>Bucket o prefisso sono cambiati.</p>
           <button type="button" className="secondary-button" disabled={blocked} onClick={() => void controller.previewActivation()}>Rivedi l’archivio</button>
+        </div>
+      )}
+      {backup?.state === "paused" && backup.pausedReason === "local_import" && (
+        <div className="drive-alert" role="status">
+          <p>
+            Sincronizzazione in pausa dopo un import locale: scegli quale copia tenere. «Usa questo computer» pubblica
+            l’archivio appena importato su Cloudflare R2; «Usa Cloudflare R2» lo sostituisce con il backup nel bucket.
+          </p>
+          <button type="button" className="secondary-button" disabled={blocked} onClick={() => void controller.previewActivation()}>Rivedi e scegli</button>
         </div>
       )}
       {backup?.error && ["retry_wait", "error"].includes(backup.state) && (

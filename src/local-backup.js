@@ -8,18 +8,33 @@
  * download of `GET /api/local-backup/export/download` (the browser shows the
  * progress; `Content-Length` is exact).
  *
- * Secrets never pass through here: the server exports only the non-secret
- * settings over HTTP. The web import (docs/local-backup-feature-06.md)
- * extends this controller.
+ * Secrets never pass through here on the way out: the server exports only
+ * the non-secret settings over HTTP.
+ *
+ * The web import (docs/local-backup-feature-06.md): the zip is sent with
+ * `PUT /api/local-backup/import/upload` (XMLHttpRequest, for the upload
+ * progress), the server extracts and verifies it and the status carries the
+ * preview (`status.import`); `confirmImport` sends the user's choice (and the
+ * secrets passphrase, which is never kept in the snapshot), `cancelImport`
+ * drops the staging or dismisses the outcome. While an import runs the
+ * status is polled every second.
  */
 
 export const STATUS_ROUTE = "/api/local-backup/status";
 export const CHECK_ROUTE = "/api/local-backup/export/check";
 export const DOWNLOAD_ROUTE = "/api/local-backup/export/download";
+export const UPLOAD_ROUTE = "/api/local-backup/import/upload";
+export const CONFIRM_ROUTE = "/api/local-backup/import/confirm";
+export const CANCEL_ROUTE = "/api/local-backup/import/cancel";
+
+/** Import stages during which the server works (the status is polled fast). */
+export const IMPORT_ACTIVE_STAGES = Object.freeze(["uploading", "extracting", "verifying", "swapping", "applying_settings"]);
 
 const POLL_INTERVAL_MS = 15_000;
 /** Polling while maintenance or an export runs (the button waits on it). */
 const FAST_POLL_MS = 2_000;
+/** Polling while an import runs on the server. */
+const IMPORT_POLL_MS = 1_000;
 const MAX_BACKOFF_MS = 5 * 60_000;
 const MAX_LISTED_PROBLEMS = 20;
 
@@ -40,6 +55,19 @@ export const LOCAL_BACKUP_ERROR_COPY = Object.freeze({
   cross_origin_request: "Richiesta rifiutata: proviene da un altro sito.",
   internal_error: "Errore interno durante il backup locale.",
   server_unreachable: "Non riesco a raggiungere il server di Wardrobe.",
+  backup_invalid: "Il file non è un backup Wardrobe valido o è danneggiato.",
+  backup_unsupported: "Questo backup è stato creato da una versione più recente di Wardrobe o usa un formato non supportato.",
+  passphrase_required: "Serve la passphrase dei segreti per applicare le chiavi scelte.",
+  passphrase_invalid: "Passphrase errata.",
+  insufficient_space: "Spazio su disco insufficiente per importare questo backup.",
+  import_running: "C’è già un import in corso.",
+  import_jobs_pending: "Ci sono import di capi in revisione: completali o annullali prima di ripristinare un backup.",
+  sync_restore_pending: "Un ripristino dal cloud è in corso o in attesa: riprova quando è terminato.",
+  drive_sync_active: "La sincronizzazione con Google Drive è attiva: disattivala prima di importare un backup.",
+  local_changed_after_preview: "I dati locali sono cambiati dopo l’anteprima: controlla la nuova anteprima e conferma di nuovo.",
+  sync_conflict: "Questa anteprima non è più valida: controlla quella nuova e riprova.",
+  cancelled: "Operazione annullata.",
+  upload_failed: "Il caricamento del file non è riuscito. Riprova.",
 });
 
 const FALLBACK_ERROR = "Non riesco a preparare il backup. Riprova tra poco.";
@@ -94,6 +122,38 @@ export function localBackupDownloadUrl({ settings = false } = {}) {
   return `${DOWNLOAD_ROUTE}?settings=${settings ? 1 : 0}`;
 }
 
+/** The settings groups of a backup, in the labels of the import card. */
+export const IMPORT_GROUP_LABELS = Object.freeze({
+  ai: "AI (provider, modelli e chiavi)",
+  "google-drive": "Google Drive",
+  "cloudflare-r2": "Cloudflare R2",
+});
+
+/** Why a group cannot be applied (or was skipped). */
+export const IMPORT_GROUP_REASONS = Object.freeze({
+  invalid: "contiene valori non validi",
+  empty: "non contiene valori",
+  r2_sync_active: "la sincronizzazione con Cloudflare R2 è attiva",
+  drive_linked: "Google Drive è collegato",
+  interrupted: "l’import si è interrotto prima di applicarle",
+  write_failed: "il file .env non si è potuto scrivere",
+});
+
+export function importGroupLabel(id) {
+  return id === "*" ? "Tutte le impostazioni scelte" : IMPORT_GROUP_LABELS[id] || id;
+}
+
+export function importGroupReason(reason) {
+  return IMPORT_GROUP_REASONS[reason] || reason;
+}
+
+/** "2 dic 2026, 10:15" from an ISO date (empty when invalid). */
+export function formatImportDate(iso) {
+  const time = Date.parse(iso || "");
+  if (!Number.isFinite(time)) return "";
+  return new Intl.DateTimeFormat("it-IT", { dateStyle: "medium", timeStyle: "short" }).format(new Date(time));
+}
+
 function presentStatus(raw) {
   if (!isRecord(raw)) return null;
   const archive = isRecord(raw.archive) && Number.isFinite(Number(raw.archive.files)) && Number.isFinite(Number(raw.archive.bytes))
@@ -103,8 +163,8 @@ function presentStatus(raw) {
     managed: raw.managed === true,
     archive,
     export: { running: raw.export?.running === true },
-    // Reserved for docs/local-backup-feature-06.md: passed through untouched.
-    import: isRecord(raw.import) ? raw.import : null,
+    // The web import (docs/local-backup-feature-06.md), as the server sends it.
+    import: isRecord(raw.import) && typeof raw.import.stage === "string" ? raw.import : null,
     maintenance: { active: raw.maintenance?.active === true, error: typeof raw.maintenance?.error === "string" ? raw.maintenance.error : null },
   };
 }
@@ -129,6 +189,27 @@ async function defaultRequest(url, options = {}) {
   return fetch(url, init);
 }
 
+/**
+ * `PUT` of the zip with upload progress (fetch has none). Resolves
+ * `{ ok, status, body }`; rejects only when the server cannot be reached.
+ */
+function defaultUploadFile({ url, file, onProgress }) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", "application/zip");
+    xhr.upload.onprogress = (event) => onProgress?.({ loaded: event.loaded, total: event.lengthComputable ? event.total : file.size });
+    xhr.onload = () => {
+      let body = null;
+      try { body = JSON.parse(xhr.responseText); } catch { body = null; }
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, body });
+    };
+    xhr.onerror = () => reject(new Error("upload failed"));
+    xhr.onabort = () => reject(new Error("upload aborted"));
+    xhr.send(file);
+  });
+}
+
 /** Starts a browser download with a temporary `<a href download>` (the progress is the browser's). */
 function defaultStartDownload(url) {
   const doc = typeof document === "undefined" ? null : document;
@@ -146,10 +227,14 @@ function defaultStartDownload(url) {
 export function createLocalBackupController({
   request = defaultRequest,
   startDownload = defaultStartDownload,
+  uploadFile = defaultUploadFile,
   setTimeoutFn = globalThis.setTimeout,
   clearTimeoutFn = globalThis.clearTimeout,
   pollIntervalMs = POLL_INTERVAL_MS,
   fastPollMs = FAST_POLL_MS,
+  importPollMs = IMPORT_POLL_MS,
+  onArchiveChanged = null,
+  onMaintenanceChange = null,
 } = {}) {
   let snapshot = {
     status: null,
@@ -159,7 +244,17 @@ export function createLocalBackupController({
     /** The last export started: `{ files, bytes, zipBytes, settings }`. */
     exported: null,
     exportError: null,
+    /** "upload" | "confirm" | "cancel" while that request runs. */
+    importBusy: null,
+    /** `{ loaded, total }` while the browser sends the zip. */
+    uploadProgress: null,
+    /** A refused import request (presented like `exportError`). */
+    importError: null,
   };
+  /** Imports confirmed or seen running in this session: their completion reloads the archive once. */
+  const watchedImports = new Set();
+  const notifiedImports = new Set();
+  let lastMaintenance = null;
   const subscribers = new Set();
   let started = false;
   let stopped = false;
@@ -187,6 +282,29 @@ export function createLocalBackupController({
     timer = setTimeoutFn(() => { timer = null; void refresh(); }, delay);
   }
 
+  /** Archive reload and maintenance lock for the rest of the app. */
+  function notify(status) {
+    const maintenance = Boolean(status?.maintenance.active);
+    const error = status?.maintenance.error || null;
+    const key = `${maintenance}:${error}`;
+    if (key !== lastMaintenance) {
+      lastMaintenance = key;
+      try { onMaintenanceChange?.(maintenance, error); } catch { /* a listener never breaks polling */ }
+    }
+    const current = status?.import;
+    if (!current?.importId) return;
+    if (IMPORT_ACTIVE_STAGES.includes(current.stage)) watchedImports.add(current.importId);
+    if (current.stage === "complete" && watchedImports.has(current.importId) && !notifiedImports.has(current.importId)) {
+      notifiedImports.add(current.importId);
+      try { onArchiveChanged?.(); } catch { /* a listener never breaks polling */ }
+    }
+  }
+
+  function nextPoll(status) {
+    if (IMPORT_ACTIVE_STAGES.includes(status?.import?.stage)) return importPollMs;
+    return status?.maintenance.active || status?.export.running ? fastPollMs : pollIntervalMs;
+  }
+
   /** Reads the status; a failed read keeps the last one and shows an error. */
   async function refresh() {
     if (stopped) return null;
@@ -196,7 +314,8 @@ export function createLocalBackupController({
       if (id !== sequence || stopped) return null;
       failures = 0;
       publish({ status, statusError: null });
-      schedule(status?.maintenance.active || status?.export.running ? fastPollMs : pollIntervalMs);
+      notify(status);
+      schedule(nextPoll(status));
       return status;
     } catch {
       if (id !== sequence || stopped) return null;
@@ -247,6 +366,92 @@ export function createLocalBackupController({
     }
   }
 
+  function importBlocked() {
+    const status = snapshot.status;
+    return Boolean(snapshot.importBusy || snapshot.busy || !status || status.managed || status.maintenance.active
+      || (status.import && (IMPORT_ACTIVE_STAGES.includes(status.import.stage) || status.import.stage === "ready")));
+  }
+
+  /**
+   * Sends a backup zip. Resolves `true` once the server accepted it (it then
+   * extracts and verifies it; the status shows the progress and the preview).
+   */
+  async function uploadBackup(file) {
+    if (!file || importBlocked()) return false;
+    publish({ importBusy: "upload", importError: null, uploadProgress: { loaded: 0, total: Number(file.size) || 0 } });
+    try {
+      let response;
+      try {
+        response = await uploadFile({
+          url: UPLOAD_ROUTE,
+          file,
+          onProgress: ({ loaded, total }) => { if (!stopped) publish({ uploadProgress: { loaded: Number(loaded) || 0, total: Number(total) || 0 } }); },
+        });
+      } catch { throw { code: "upload_failed" }; }
+      if (stopped) return false;
+      if (!response?.ok) throw response?.body?.error || { code: "upload_failed" };
+      if (typeof response.body?.importId === "string") watchedImports.add(response.body.importId);
+      return true;
+    } catch (error) {
+      if (!stopped) publish({ importError: presentLocalBackupError(error) });
+      return false;
+    } finally {
+      if (!stopped) {
+        publish({ importBusy: null, uploadProgress: null });
+        void refresh();
+      }
+    }
+  }
+
+  /**
+   * The user's choice on the preview: `{ replaceConfirmed, groups, passphrase }`.
+   * The passphrase goes straight into the request body and is not kept.
+   */
+  async function confirmImport({ replaceConfirmed = false, groups = [], passphrase = null } = {}) {
+    const current = snapshot.status?.import;
+    if (snapshot.importBusy || current?.stage !== "ready" || !current.preview?.actionToken) return false;
+    publish({ importBusy: "confirm", importError: null });
+    try {
+      const chosen = Array.isArray(groups) ? groups.filter((group) => typeof group === "string") : [];
+      const body = {
+        importId: current.importId,
+        actionToken: current.preview.actionToken,
+        replaceConfirmed: replaceConfirmed === true,
+        settings: chosen.length ? { groups: chosen, passphrase: typeof passphrase === "string" && passphrase ? passphrase : null } : null,
+      };
+      await send(CONFIRM_ROUTE, { method: "POST", body: JSON.stringify(body) });
+      watchedImports.add(current.importId);
+      return true;
+    } catch (error) {
+      if (!stopped) publish({ importError: presentLocalBackupError(error) });
+      return false;
+    } finally {
+      if (!stopped) {
+        publish({ importBusy: null });
+        void refresh();
+      }
+    }
+  }
+
+  /** Drops the staging (up to the preview) or dismisses the last outcome. */
+  async function cancelImport() {
+    if (snapshot.importBusy) return false;
+    const current = snapshot.status?.import;
+    publish({ importBusy: "cancel", importError: null });
+    try {
+      await send(CANCEL_ROUTE, { method: "POST", body: JSON.stringify(current?.importId ? { importId: current.importId } : {}) });
+      return true;
+    } catch (error) {
+      if (!stopped) publish({ importError: presentLocalBackupError(error) });
+      return false;
+    } finally {
+      if (!stopped) {
+        publish({ importBusy: null });
+        void refresh();
+      }
+    }
+  }
+
   return {
     getSnapshot: () => snapshot,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); },
@@ -265,7 +470,10 @@ export function createLocalBackupController({
     refresh,
     checkExport,
     exportBackup,
+    uploadBackup,
+    confirmImport,
+    cancelImport,
     downloadUrl: localBackupDownloadUrl,
-    clearMessages() { publish({ exportError: null, exported: null }); },
+    clearMessages() { publish({ exportError: null, exported: null, importError: null }); },
   };
 }

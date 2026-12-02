@@ -67,4 +67,89 @@ Metodo `pauseForLocalImport()` (regola 4) e stato sicuro che espone il motivo de
 
 ## Interfacce consegnate
 
-_Da compilare a fine implementazione: rotte e stadi effettivi, accessor aggiunti ai plugin esistenti, divergenze dal piano._
+Consegnato il 2026-12-02 sul branch `feat/local-backup`, in commit propri (annullabili senza toccare 01–05). Nessuna dipendenza nuova.
+
+### `scripts/local-backup-recovery.mjs` (leggero: nessun `yauzl`, nessun manager)
+
+- Costanti: `LOCAL_BACKUP_CONTROL_DIR = path.join(".local-backup", "import")`, `LOCAL_BACKUP_KIND = "local-backup"`, `LAST_RESULT_FILE = "last-result.json"`.
+- `localBackupImportPaths(dataDir)` → `{ dir, journal, lastResult }` (il journal è `restore-journal.json` di `runArchiveSwap`).
+- `recoverLocalBackupImport({ dataDir, onRename, onJournalSave, onDurability, now })`: `lstat` del journal (ENOENT/ENOTDIR → `{ recovered: false }` senza creare nulla), poi `withArchiveMaintenance(root, () => recoverArchiveSwap({ controlDir, kind: "local-backup", onCommitted, onRolledBack }), { recovery: true })`. `onCommitted`/`onRolledBack` scrivono `last-result.json` con `recoveredAfterCrash: true`. Lo stato R2 non viene toccato (la pausa `local_import` è già persistita prima dello swap).
+- `readLastImportResult(dataDir)` (→ oggetto normalizzato o `null`), `writeLastImportResult(dataDir, result)` (atomico, `saveJson`), `removeLastImportResult(dataDir)`, `normalizeImportResult(value)`, `crashResult(journal, outcome, now)`.
+- Forma di `last-result.json` (ricostruita campo per campo, mai valori):
+
+  ```jsonc
+  { "version": 1, "importId": "<uuid>", "backupId": "<uuid>", "outcome": "committed" | "rolled_back",
+    "recoveredAfterCrash": false, "completedAt": "<ISO>", "archiveGeneration": 10 | null,
+    "backup": { "createdAt", "appVersion", "source", "files", "bytes" } | null,
+    "settings": { "applied": ["ai"], "skipped": [{ "group", "reason" }], "shadowed": ["KEY"] } | null }
+  ```
+
+### `scripts/archive-coordinator.mjs`
+
+`DEFAULT_RECOVERY_ORDER = ["google-drive", "cloudflare-r2", "local-backup"]`; `DEFAULT_RECOVERIES["local-backup"]` importa pigramente `local-backup-recovery.mjs`. Nient'altro cambiato (`ensureArchiveRecovered` restituisce ancora `results["google-drive"] ?? results`; `archive-recovery-registry.test.mjs` invariato e verde). Verificato anche nel bundle del sidecar: con un journal `local-backup` corrotto `server.cjs export-data` esce con `recovery_required`, senza il journal riesce.
+
+### `scripts/cloudflare-r2-sync.mjs` (worker)
+
+- `pauseForLocalImport()` → `{ enabled, paused, pausedReason }` (modalità precedente): ferma il ciclo in corso (`abortActive`), e **solo se la sync è `enabled`** scrive subito `paused: true`, `pausedReason: "local_import"` (epoch + 1). Una sync disattivata resta com'è.
+- `restoreAfterLocalImport(previous)` (**metodo in più rispetto al piano**, vedi divergenze): solo se la pausa è ancora `local_import`; se prima era attiva e non in pausa riprende (e avvia un ciclo), altrimenti rimette `paused`/`pausedReason` precedenti.
+- `getSafeStatus()` esponeva già `pausedReason`. Le suite R2 passano invariate.
+
+### `scripts/local-backup-restore.mjs`
+
+`createLocalBackupImportManager({ dataDir, sync, root, env, onEnvSaved, managed, now, swapHooks, statfs, testHooks, log })`:
+
+- `sync`: `{ r2Worker, r2Manager, driveWorker, driveService }` (ognuno facoltativo, può restituire `null`). `root` = cartella del progetto (`.env`); `env` = ambiente che può oscurare `.env` (`process.env`; nei test `{}`); `managed()` → `true` nell'app desktop; `swapHooks` = `{ onRename, onJournalSave, onDurability }` passati a `runArchiveSwap`; `testHooks.beforeMaintenance()` gira tra la conferma e `withArchiveMaintenance` (dopo la pausa R2).
+- Metodi: `init()` (elimina gli staging senza journal, salvo quelli in volo nello stesso processo; con un journal presente non tocca nulla), `receiveUpload(req, { contentLength })` → `{ importId, stage: "extracting" }`, `confirm({ importId, actionToken, replaceConfirmed, settings: { groups, passphrase } | null })` → `{ status: "running", importId }`, `cancel({ importId? })` → `{ status: "cancelled" | "dismissed" | "idle" }`, `status()`, `isRunning()`, `abortTransfers()`, `settled()`, `stop()`. Esporta anche `toImportError(error)` e riesporta le due costanti.
+- Staging: `.local-backup/import/<importId>/upload.zip.part` → `upload.zip` → `incoming/` (`extractBackup`) → `inspectBackup` sullo zip → `meta/backup.json` + `meta/settings/*` (verificati rileggendoli con `readBackupSettings({ from: meta, includeSecrets: false })`) → **solo allora** lo zip viene eliminato → anteprima. `importId = randomUUID()` = `transactionId` di `runArchiveSwap`.
+- `status()` → `null` oppure `{ stage, importId, transfer: { phase, files, doneFiles, bytes, doneBytes } | null, preview, result, error }`. Stadi: `uploading`, `extracting`, `verifying`, `ready`, `swapping`, `applying_settings`, `complete`, `failed`, `recovery_required`. Senza import in memoria: journal su disco → `recovery_required`; altrimenti `last-result.json` → `complete` (o `failed` per `rolled_back`) con `result`.
+- `preview` (solo in `ready`): `{ actionToken, expiresInMs, backup: { backupId, createdAt, appVersion, source, files, bytes, archiveGeneration, aiMode }, local: { valid, populated, files, bytes }, decision: "to_empty" | "equivalent" | "different" | "local_invalid", settings: { config, secretNames, invalid, groups: [{ id, available, blockedReason, config, secretNames }] } | null, sync: { r2Enabled, driveEnabled, driveLinked }, jobsPending, blockers: ["drive_sync_active" | "import_jobs_pending" | "sync_restore_pending" | "archive_maintenance" | "recovery_required"] }`. `sync`, `jobsPending`, `blockers` e la disponibilità dei gruppi si ricalcolano a ogni `status()`; token, impronta locale e decisione no. `blockedReason`: `invalid` (chiave non valida o valore con `$`), `r2_sync_active`, `drive_linked`.
+- Token: `randomUUID()`, 10 minuti, legato a `importId`, `inventoryFingerprint(buildArchiveInventory(dataDir))` (hash completi) e `inventoryFingerprint` dell'inventario dello staging. Scaduto o diverso → `sync_conflict` e una **nuova anteprima** (nuovo token). Consumato solo quando il job parte: un errore correggibile alla conferma (`invalid_request` `replace_not_confirmed`, `passphrase_*`, precondizioni) lo lascia valido.
+- Conferma: `replaceConfirmed: true` obbligatorio se `local.populated`; precondizioni (`managed_by_desktop`, manutenzione → `archive_maintenance`/`recovery_required`, `sync_restore_pending`, `drive_sync_active`, `import_jobs_pending`, `insufficient_space` per la copia di rollback); gruppi = quelli presenti nel backup (altrimenti `invalid_request` `settings_group_unavailable`); la passphrase si chiede solo se un gruppo scelto ha segreti e si verifica qui (`readBackupSettings({ from: meta })`).
+- Job: impronta dello staging ricalcolata → `pauseForLocalImport()` → `testHooks.beforeMaintenance` → `withArchiveMaintenance(dataDir, () => { precondizioni di nuovo; runArchiveSwap({ …, expectedLocalFingerprint, kind: "local-backup", extra: { backupId, backup, settingsGroups } }) }, { waitMs: 60_000 })`. `afterCommit` scrive `last-result.json` con i gruppi scelti come `skipped` `interrupted` (o col motivo di blocco); dopo il commit `applySettingsToEnvFile` (gruppi bloccati da una sync → `skipped` con `r2_sync_active`/`drive_linked`; scrittura fallita → `write_failed`), poi `last-result.json` definitivo, poi `onEnvSaved({ envPath, content, removed })`.
+- Errori del job: `archive_control_invalid` → `recovery_required` (tutto resta come prova, R2 resta in pausa); `local_changed_after_preview`, `import_jobs_pending`, `drive_sync_active`, `sync_restore_pending`, `archive_maintenance`, `insufficient_space`, `managed_by_desktop` prima dello swap → sync R2 riportata alla modalità precedente, staging conservato, **di nuovo `ready` con una nuova anteprima** e `error`; il resto → sync ripristinata, staging eliminato, `failed`.
+
+### `scripts/local-backup-api.mjs` (esteso)
+
+- Rotte: `PUT /api/local-backup/import/upload` (`Content-Type` `application/zip`, `application/octet-stream` o `application/x-zip-compressed`; `Content-Length` obbligatorio; → `202 { importId, stage }`), `POST …/import/confirm` (corpo ≤ 16 KiB, solo le chiavi `importId`, `actionToken`, `replaceConfirmed`, `settings: { groups, passphrase }`; → `202`), `POST …/import/cancel` (`{ importId? }`; → `200`). Tutte same-origin (`403 cross_origin_request`), `409 managed_by_desktop` in modalità managed, `405` col metodo sbagliato. Un upload rifiutato o interrotto risponde e chiude la connessione (`Connection: close`) invece di lasciare una richiesta letta a metà.
+- `status.import` = `manager.status()` (resta `null` a riposo, come prima).
+- `configResolved` crea il manager, registra `registerArchiveRecovery(dataDir, "local-backup", …)` e restituisce `manager.init()` (la guardia resta creata in modo sincrono). Opzioni nuove (per i test): `swapHooks`, `importHooks`, `statfs`, `processEnv`. Metodo nuovo del plugin: `getImportManager()`.
+- Shutdown: lo `shutdownSignal` (e il wrapper di `server.close`) chiama anche `manager.abortTransfers()`; il wrapper di `close` attende poi `manager.stop()` (= attesa dello swap in corso, poi eliminazione di uno staging `ready`/`failed` che nessuno potrà più confermare).
+
+### `scripts/api-plugins.mjs`
+
+`sync` passato al plugin ha in più `driveService: () => drive.getService?.() || null` (accessor già esistente del plugin Drive), per sapere se Drive è collegato (`getStatus().state` in `connected`, `reconnect_required`, `target_changed`). Nessun plugin esistente modificato.
+
+### Web UI
+
+- `src/local-backup.js`: costanti `UPLOAD_ROUTE`, `CONFIRM_ROUTE`, `CANCEL_ROUTE`, `IMPORT_ACTIVE_STAGES`, `IMPORT_GROUP_LABELS`, `IMPORT_GROUP_REASONS`; `importGroupLabel`, `importGroupReason`, `formatImportDate`; `LOCAL_BACKUP_ERROR_COPY` con i codici dell'import e `upload_failed`. `createLocalBackupController` accetta in più `uploadFile({ url, file, onProgress })` (default `XMLHttpRequest`), `importPollMs` (1 s), `onArchiveChanged`, `onMaintenanceChange(active, error)`; snapshot in più `importBusy`, `uploadProgress`, `importError`; metodi `uploadBackup(file)`, `confirmImport({ replaceConfirmed, groups, passphrase })` (la passphrase va solo nel corpo, mai nello snapshot), `cancelImport()`. `onArchiveChanged` scatta una volta per un import confermato o visto in corso in questa sessione e arrivato a `complete`.
+- `src/local-backup.jsx`: `LocalBackupRestoreCard` sostituisce `LocalBackupRestoreInfo` (selettore `.zip`, progresso di upload e del server, anteprima con avvisi, valori non segreti, una casella per gruppo non preselezionata, passphrase, casella "Sostituisci tutto l'archivio su questo computer", esito con gruppi applicati/saltati/oscurati e passi successivi, "Chiudi" che chiama `cancel`). `LocalBackupSettings({ onArchiveChanged, onMaintenanceChange })`; `useLocalBackup` accetta le stesse callback e riporta `false` allo smontaggio.
+- `src/settings-modal.jsx`: terzo contributo alla manutenzione (`localMaintenance`) e `onArchiveChanged` passato alla scheda.
+- `src/cloudflare-r2-storage.jsx`: etichetta di stato e avviso per `pausedReason === "local_import"` con il pulsante "Rivedi e scegli" che apre l'anteprima di attivazione esistente.
+
+### Test
+
+- `test/local-backup-restore.test.mjs` (10): server reale (upload → `ready` → 400 senza `replaceConfirmed` → `202` non bloccato dall'admission → `complete`, contenuto = backup, generazione > 9, solo `last-result.json` in `import/`, token riusato → `409 sync_conflict`, `cancel` congeda l'esito); archivio vuoto `to_empty`; token scaduto e archivio cambiato dopo l'anteprima (`local_changed_after_preview`, archivio intatto, nuova conferma riuscita); precondizioni (`jobs/` prima della conferma, job creato tra conferma e manutenzione, intent R2, Drive attivo, managed); harness R2 reale con fake S3 (errore prima dello swap → sync ripresa; import → `paused` + `local_import`, nessun PUT/POST/DELETE dopo lo swap anche con `runOnce`/`syncNow`, `head.json` invariato); impostazioni (passphrase errata/mancante prima di ogni modifica, gruppi applicati su `.env` temporaneo, R2 saltato con `r2_sync_active`, `onEnvSaved`, sentinelle assenti da risposte, `console.*` e `last-result.json`); `cancel` e `init`; recovery predefinita senza journal non crea `.local-backup`; shutdown (upload interrotto e staging eliminato, `close()` che attende il commit di uno swap fermo a un rename); stesso controllo delle impostazioni via HTTP con `.env` ricaricato in place.
+- `test/local-backup-restore-crash.test.mjs` + `test/helpers/local-backup-restore-child.mjs`: figlio con worker R2 reale (fake S3) e impostazioni `ai`, ucciso a 8 confini (1, 2, 3, ⅓, ½, ultimi tre) degli hook `onRename`/`onJournalSave`; recovery **senza plugin**, alternando `ensureArchiveRecovered` e `withArchiveWriteLease`: archivio valido, uguale al precedente byte per byte o al backup (generazione più alta), journal sparito, R2 `enabled + paused + local_import`, nessun `.env`, `last-result.json` con `recoveredAfterCrash: true` e `{ group: "*", reason: "interrupted" }` quando il journal esisteva, nessuna sentinella; almeno un caso finalizzato e tre annullati con journal.
+- Helper `test/helpers/local-backup-import-fixture.mjs`: `contentMap`, `makeBackupZip`, `makeManager`, `upload`, `uploadReady`, `waitStage`, `importFolder`, `CONTROL_CATALOGS`.
+- `test/local-backup-client.test.mjs` (+2): upload con progresso, polling a 1 s, conferma senza passphrase nello snapshot, una sola ricarica, manutenzione segnalata; upload rifiutato, passphrase errata, `cancel` con l'`importId`, server irraggiungibile.
+
+### Divergenze dal piano
+
+- **`restoreAfterLocalImport(previous)` nel worker R2**: il piano chiedeva solo `pauseForLocalImport()`, ma con una sync già in pausa per un altro motivo (`conflict`, `target_changed`) il ripristino "alla modalità precedente" richiede di rimettere quel motivo, e scriverlo da fuori senza la serializzazione del worker sarebbe una corsa. `pauseForLocalImport` restituisce anche `pausedReason`, e non tocca una sync disattivata.
+- **`driveService` nell'oggetto `sync`**: "Drive collegato" (regola 6) non si legge dal worker di sync; l'accessor `getService()` esisteva già.
+- **Gruppi bloccati da una sync accettati alla conferma** e riportati come `skipped` col motivo (regola 6), invece di rifiutare la conferma; un gruppo assente dal backup → `invalid_request`.
+- **`last-result.json` scritto due volte**: in `afterCommit` (gruppi scelti come `interrupted`, prima di toccare `.env`) e di nuovo dopo `.env` con l'esito reale. Un crash tra le due scritture lascia "non applicate", come chiede la regola 6.
+- In `recoveredAfterCrash` `settings` è `null` se l'import non aveva gruppi scelti (dal journal, `extra.settingsGroups`), altrimenti `{ applied: [], skipped: [{ group: "*", reason: "interrupted" }], shadowed: [] }`.
+- **Errori correggibili riportano a `ready`** con una nuova anteprima (staging conservato) invece che a `failed`; `cancel` su un esito finale lo congeda (`dismissed`, elimina `last-result.json`).
+- Ritorno di `confirm`: `{ status: "running", importId }`.
+- **Asserzioni modificate** in `test/local-backup-api.test.mjs` (non previsto tra le eccezioni del piano, ma inevitabile): il test della Feature 05 fissava `404` per `import/upload|confirm|cancel` ("le rotte di import rispondono 404 fino alla Feature 06"). Ora `/api/local-backup/unknown` resta `404` e le rotte di import rispondono `405`/`400`/`200`; tutte le altre asserzioni sono invariate.
+
+### Verifiche eseguite
+
+- `node --test --test-force-exit test/local-backup-restore-crash.test.mjs test/local-backup-restore.test.mjs`: 11/11, ripetuto 4 volte di fila senza fallimenti (il test di crash dura ~11 s: 9 processi figli).
+- `node --test --test-force-exit test/local-backup-api.test.mjs test/archive-recovery-registry.test.mjs test/standalone-server.test.mjs test/cloudflare-r2-restore-crash.test.mjs test/cloudflare-r2-sync.test.mjs test/cloudflare-r2-archive.test.mjs test/cloudflare-r2-shutdown.test.mjs test/cloudflare-r2-admission.test.mjs`: 49 pass, 0 fail, 1 skip (preesistente). `test/local-backup-client.test.mjs`: 10/10.
+- `npm test` (senza `--test-force-exit`): **non termina** su questa macchina Windows, come già annotato dalle feature 02–05: dopo il file `google-drive-feature02.test.mjs` il processo resta appeso (fermato dopo ~25 minuti). Rieseguito con `node --test --test-force-exit test/*.test.mjs`: **719 test, 710 pass, 8 fail, 1 skip**. Falliti: quelli preesistenti e legati a Windows delle feature 01–05 (`archive-store.test.mjs` ×2, `bulk-import-archive-acceptance.test.mjs` ×2, `google-drive-feature02.test.mjs` ×2 — permessi/rename, variano tra un'esecuzione e l'altra —, `google-drive-feature04.test.mjs` › `drains a separate CLI process lease…`) più `google-drive-feature04.test.mjs` › `rolls back byte-for-byte when a replacement rename fails`, che passa 2 volte su 2 da solo e nell'esecuzione dell'intero file da solo (37/38, unico fallito quello preesistente, come per la Feature 05): dipende dal carico.
+- `npm run build`: ok (solo l'avviso preesistente sulla dimensione dei chunk). `git diff --check`: ok.
+- `cd desktop && npm run bundle-server`: `server.cjs` da 2.763.633 a **2.805.816 byte**, external invariati (`@huggingface/transformers`, `ipx`, `sharp`); con un journal `local-backup` corrotto `server.cjs export-data` esce con `recovery_required` (la recovery predefinita è nel bundle), senza journal esporta.
+- Render statico (`react-dom/server`) di `LocalBackupRestoreCard` in tutti gli stadi (riposo, upload, estrazione, anteprima con avvisi e gruppi, swap, completato con recupero dopo un crash, fallito, `recovery_required`) e di `LocalBackupSettings`: nessun errore. Nessuna verifica visiva in un browser.
+- Non eseguiti: `npm test` in `desktop/` e `cargo test` (la feature non tocca `desktop/`; solo il bundle rigenerato, non versionato).
