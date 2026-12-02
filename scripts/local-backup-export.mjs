@@ -825,7 +825,7 @@ function errorLine(error) {
 }
 
 /** The first line of `stdin` (without the line break), at most 16 KiB; `null` without stdin. */
-async function readFirstLine(stdin) {
+export async function readFirstLine(stdin) {
   if (!stdin || typeof stdin.on !== "function") return null;
   const chunks = [];
   let total = 0;
@@ -860,7 +860,7 @@ async function readFirstLine(stdin) {
 }
 
 /** Reads one line from a terminal without echoing it. */
-function promptHidden(stdin, stderr, prompt) {
+export function promptHidden(stdin, stderr, prompt) {
   return new Promise((resolve, reject) => {
     let value = "";
     stderr.write(prompt);
@@ -910,7 +910,7 @@ async function obtainPassphrase({ fromStdin, stdin, stderr }) {
  * stderr: at most one every `intervalMs`, and the latest state again at
  * least every `heartbeatMs` while the command works.
  */
-function progressReporter(stderr, { enabled, intervalMs = 250, heartbeatMs = 5000 } = {}) {
+export function progressReporter(stderr, { enabled, intervalMs = 250, heartbeatMs = 5000 } = {}) {
   if (!enabled) return { update() {}, stop() {} };
   let state = null;
   let lastAt = 0;
@@ -935,7 +935,7 @@ function usageError(reason) {
   return new LocalBackupError("invalid_request", { reason, help: "node scripts/server.mjs export-data --help" });
 }
 
-function parseReason(error) {
+export function parseReason(error) {
   // parseArgs messages can quote a stray argument (it could be a secret typed
   // by mistake), so only the kind of mistake is reported.
   switch (error?.code) {

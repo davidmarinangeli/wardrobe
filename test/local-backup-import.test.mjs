@@ -1,0 +1,717 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { crc32, deflateRawSync } from "node:zlib";
+import { buildArchiveInventory, validateArchive } from "../scripts/archive-store.mjs";
+import { IMPORT_DATA_EXIT, importDataFolder, runImportDataCli } from "../scripts/data-import.mjs";
+import { exportBackupToFile } from "../scripts/local-backup-export.mjs";
+import { CONFIG_ENTRY, LocalBackupError, MANIFEST_ENTRY, SECRETS_ENTRY } from "../scripts/local-backup-format.mjs";
+import {
+  applySettingsToEnvFile, extractBackup, inspectBackup, readBackupSettings, runBackupInspectCli,
+} from "../scripts/local-backup-import.mjs";
+import { DECOY_PATHS, readBackupEntries, seedBackupArchive, sentinelSettings, sha256, tempDir, textSink } from "./helpers/local-backup-fixture.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SECRET_VALUES = Object.values(sentinelSettings().secrets);
+
+async function rejectsWith(promise, code) {
+  let caught = null;
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof LocalBackupError, `expected LocalBackupError, got ${error?.stack || error}`);
+    assert.equal(error.code, code);
+    caught = error;
+    return true;
+  });
+  return caught;
+}
+
+async function exists(file) {
+  try { await stat(file); return true; } catch { return false; }
+}
+
+/** Every file under `dir` as `relative path → sha256` (sorted), hidden folders included. */
+async function treeOf(dir) {
+  const out = {};
+  for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile()) continue;
+    const full = path.join(entry.parentPath ?? entry.path, entry.name);
+    out[path.relative(dir, full).split(path.sep).join("/")] = sha256(await readFile(full));
+  }
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+async function makeBackup(t, { generation = 3, settings = null, name = "backup.zip" } = {}) {
+  const base = await tempDir(t, "wardrobe-lb-import-");
+  const dataDir = path.join(base, "source-data");
+  const seeded = await seedBackupArchive(dataDir, { generation });
+  const zip = path.join(base, name);
+  await exportBackupToFile({ dataDir, to: zip, settings });
+  return { base, dataDir, zip, seeded };
+}
+
+/** A populated target: a valid archive of `generation` plus private state that must stay with it. */
+async function makeTarget(base, { generation = 9 } = {}) {
+  const target = path.join(base, "target", "data");
+  await seedBackupArchive(target, { generation, decoys: true });
+  return target;
+}
+
+async function runImport(argv, { env = {}, stdin = Readable.from([]), cwd, ...rest } = {}) {
+  const stdout = textSink();
+  const stderr = textSink();
+  const code = await runImportDataCli(argv, { stdin, stdout, stderr, env, cwd, ...rest });
+  return { code, stdout: stdout.text(), stderr: stderr.text() };
+}
+
+async function runInspect(argv, { env = {}, stdin = Readable.from([]), cwd } = {}) {
+  const stdout = textSink();
+  const stderr = textSink();
+  const code = await runBackupInspectCli(argv, { stdin, stdout, stderr, env, cwd });
+  return { code, stdout: stdout.text(), stderr: stderr.text() };
+}
+
+function errorOf(stderr) {
+  const line = stderr.trim().split("\n").reverse().find((entry) => entry.startsWith("{\"error\""));
+  assert.ok(line, `no error line in ${stderr}`);
+  return JSON.parse(line).error;
+}
+
+/** Captures console.* while `task` runs. */
+async function withConsoleCapture(task) {
+  const lines = [];
+  const saved = {};
+  for (const method of ["log", "info", "warn", "error", "debug"]) {
+    saved[method] = console[method];
+    console[method] = (...args) => { lines.push(args.map(String).join(" ")); };
+  }
+  try { return { result: await task(), lines }; }
+  finally { Object.assign(console, saved); }
+}
+
+function assertNoSecrets(text, label) {
+  for (const value of SECRET_VALUES) assert.ok(!String(text).includes(value), `${label} leaks a secret value`);
+  assert.ok(!String(text).includes(sentinelSettings().passphrase), `${label} leaks the passphrase`);
+}
+
+// ---------------------------------------------------------------- hand-made zips
+
+/** Minimal zip writer (from test/local-backup-zip.test.mjs): every field under the test's control. */
+function rawZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8");
+    const data = entry.data ?? Buffer.alloc(0);
+    const method = entry.method ?? 0;
+    const stored = method === 8 ? deflateRawSync(data) : data;
+    const flags = (entry.flags ?? 0) | 0x800;
+    const crc = crc32(data);
+    const compressedSize = entry.compressedSize ?? stored.length;
+    const uncompressedSize = entry.uncompressedSize ?? data.length;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(0x5821, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressedSize, 18);
+    local.writeUInt32LE(uncompressedSize, 22);
+    local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE((3 << 8) | 20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt16LE(0x5821, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressedSize, 20);
+    central.writeUInt32LE(uncompressedSize, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE((entry.external ?? ((0o100644 << 16) >>> 0)) >>> 0, 38);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, name, stored);
+    centrals.push(central, name);
+    offset += local.length + name.length + stored.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+/**
+ * Rewrites a backup: `mutate({ entries, manifest })` changes the entry map
+ * (`name → Buffer`) and/or the parsed manifest. With `resync` the manifest's
+ * inventory, totals and settings hashes follow the changed entries first.
+ */
+async function forgeBackup(source, destination, mutate, { resync = false } = {}) {
+  const entries = await readBackupEntries(source);
+  const manifest = JSON.parse(entries.get(MANIFEST_ENTRY).toString("utf8"));
+  entries.delete(MANIFEST_ENTRY);
+  const extra = await mutate({ entries, manifest }) || {};
+  if (resync) {
+    for (const file of manifest.archive.inventory.files) {
+      const bytes = entries.get(`data/${file.path}`);
+      if (bytes) { file.size = bytes.length; file.sha256 = sha256(bytes); }
+    }
+    manifest.archive.files = manifest.archive.inventory.files.length;
+    manifest.archive.bytes = manifest.archive.inventory.files.reduce((total, file) => total + file.size, 0);
+    for (const [half, name] of [["config", CONFIG_ENTRY], ["secrets", SECRETS_ENTRY]]) {
+      const bytes = entries.get(name);
+      if (manifest.settings?.[half] && bytes) { manifest.settings[half].size = bytes.length; manifest.settings[half].sha256 = sha256(bytes); }
+    }
+  }
+  const list = [...entries].map(([name, data]) => ({ name, data, ...(extra[name] || {}) }));
+  list.push({ name: MANIFEST_ENTRY, data: Buffer.from(`${JSON.stringify(manifest)}\n`) });
+  await writeFile(destination, rawZip(list));
+  return destination;
+}
+
+// ---------------------------------------------------------------- roundtrip and generation
+
+test("roundtrip: export-data → import-data --from <zip> into an empty folder is identical, with progress and no staging left", async (t) => {
+  const { base, dataDir, zip } = await makeBackup(t);
+  const target = path.join(base, "fresh", "data");
+  const { code, stdout, stderr } = await runImport(["--from", zip, "--to", target, "--progress"], { cwd: base });
+  assert.equal(code, IMPORT_DATA_EXIT.ok, stderr);
+  const summary = JSON.parse(stdout);
+  const original = await buildArchiveInventory(dataDir);
+  const imported = await buildArchiveInventory(target);
+  assert.deepEqual(imported, original);
+  assert.equal(summary.files, original.files.length);
+  assert.equal(summary.bytes, original.files.reduce((total, file) => total + file.size, 0));
+  assert.equal(summary.to, target);
+  assert.equal(summary.backup, null);
+  assert.equal(summary.source.kind, "backup");
+  assert.match(summary.source.backupId, /^[0-9a-f-]{36}$/);
+  assert.equal(summary.source.appVersion, "0.0.0");
+  assert.equal(summary.archiveGeneration, 3, "an empty target keeps the backup's generation, byte for byte");
+  assert.equal(summary.settings, null);
+  assert.deepEqual(summary.warnings, []);
+  for (const decoy of DECOY_PATHS) assert.ok(!(await exists(path.join(target, ...decoy.split("/")))), `${decoy} did not travel`);
+  assert.deepEqual(await readdir(path.dirname(target)), ["data"], "no staging folder next to the target");
+  assert.ok((await validateArchive(target, imported)).valid);
+
+  const phases = stderr.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).progress?.phase);
+  for (const phase of ["extracting", "verifying", "placing"]) assert.ok(phases.includes(phase), `progress phase ${phase} in ${phases}`);
+});
+
+test("import over an archive of higher generation lifts the generation, seals browser state and keeps private state aside", async (t) => {
+  const { base, zip } = await makeBackup(t, { generation: 3 });
+  const target = await makeTarget(base, { generation: 9 });
+  const before = await treeOf(target);
+
+  const refused = await runImport(["--from", zip, "--to", target], { cwd: base });
+  assert.equal(refused.code, IMPORT_DATA_EXIT.targetPopulated);
+  assert.equal(errorOf(refused.stderr).code, "target_populated");
+  assert.deepEqual(await treeOf(target), before, "target untouched");
+  assert.deepEqual(await readdir(path.dirname(target)), ["data"], "no staging left");
+
+  const now = () => new Date("2026-12-02T10:15:00.000Z");
+  const { code, stdout, stderr } = await runImport(["--from", zip, "--to", target, "--replace"], { cwd: base, now });
+  assert.equal(code, IMPORT_DATA_EXIT.ok, stderr);
+  const summary = JSON.parse(stdout);
+  assert.ok(summary.archiveGeneration >= 10, `generation ${summary.archiveGeneration}`);
+  const metadata = JSON.parse(await readFile(path.join(target, "archive-metadata.json"), "utf8"));
+  const browser = JSON.parse(await readFile(path.join(target, "browser-state.json"), "utf8"));
+  assert.equal(metadata.archiveGeneration, summary.archiveGeneration);
+  assert.equal(browser.archiveGeneration, summary.archiveGeneration);
+  assert.equal(browser.migrationSealed, true);
+  const inventory = await buildArchiveInventory(target);
+  assert.ok((await validateArchive(target, inventory)).valid);
+  assert.equal(summary.files, inventory.files.length);
+  assert.equal(summary.bytes, inventory.files.reduce((total, file) => total + file.size, 0));
+
+  assert.equal(summary.backup, `${target}.before-import-20261202T101500Z`);
+  const aside = await treeOf(summary.backup);
+  assert.deepEqual(aside, before, "the previous folder is kept whole, private state included");
+  assert.ok(aside[".google-drive/token.json"] && aside["jobs/x/job.json"]);
+  assert.ok(!(await exists(path.join(target, ".google-drive"))) && !(await exists(path.join(target, "jobs"))));
+  assert.deepEqual((await readdir(path.dirname(target))).sort(), ["data", "data.before-import-20261202T101500Z"]);
+});
+
+test("a folder source over an existing archive is lifted too; into an empty target it stays byte for byte", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-folder-");
+  const source = path.join(base, "clone-data");
+  await seedBackupArchive(source, { generation: 3, decoys: false });
+  const target = await makeTarget(base, { generation: 9 });
+  const summary = await importDataFolder({ from: source, to: target, replace: true });
+  assert.equal(summary.archiveGeneration, 10);
+  assert.deepEqual(summary.source, { kind: "folder", backupId: null, createdAt: null, appVersion: null });
+  assert.equal(summary.settings, null);
+  assert.ok((await validateArchive(target, await buildArchiveInventory(target))).valid);
+
+  const empty = path.join(base, "empty");
+  const plain = await importDataFolder({ from: source, to: empty });
+  assert.equal(plain.archiveGeneration, 3);
+  assert.deepEqual(await buildArchiveInventory(empty), await buildArchiveInventory(source));
+});
+
+// ---------------------------------------------------------------- hostile and broken backups
+
+test("hostile or inconsistent backups exit 2 and leave the target and its folder untouched", async (t) => {
+  const { base, zip } = await makeBackup(t, { settings: sentinelSettings() });
+  const target = await makeTarget(base);
+  const before = await treeOf(target);
+  const forged = path.join(base, "forged");
+  await mkdir(forged);
+  const png = Buffer.from("hostile png bytes");
+
+  const cases = {
+    "data entry not in the manifest": ({ entries }) => { entries.set("data/imported/extra.png", png); },
+    "listed file missing": ({ entries }) => { entries.delete("data/imported/a.png"); },
+    "wrong hash, same size": ({ entries }) => {
+      const bytes = Buffer.from(entries.get("data/imported/sub/b.jpg"));
+      bytes[10] ^= 0xff;
+      entries.set("data/imported/sub/b.jpg", bytes);
+    },
+    "size differs from the manifest": ({ entries }) => { entries.set("data/imported/a.png", Buffer.concat([entries.get("data/imported/a.png"), Buffer.from("x")])); },
+    "unknown top-level entry": ({ entries }) => { entries.set("notes/readme.png", png); },
+    "path traversal": ({ entries }) => { entries.set("data/../../evil.png", png); },
+    "symlink entry": ({ entries }) => { entries.set("data/imported/link.png", Buffer.from("../../../etc/passwd")); return { "data/imported/link.png": { external: (0o120777 << 16) >>> 0 } }; },
+    "deflated entry": ({ entries }) => { entries.set("data/imported/a.png", entries.get("data/imported/a.png")); return { "data/imported/a.png": { method: 8 } }; },
+    "encrypted entry": () => ({ "data/imported/a.png": { flags: 0x1 } }),
+    "case-insensitive duplicate": ({ entries }) => { entries.set("data/imported/A.png", entries.get("data/imported/a.png")); },
+    "settings/config.json changed after export": ({ entries }) => {
+      const text = entries.get(CONFIG_ENTRY).toString("utf8").replace("gpt-image-sentinel-model", "gpt-image-sentinel-mode2");
+      entries.set(CONFIG_ENTRY, Buffer.from(text));
+    },
+  };
+  const resynced = {
+    "catalog cites a media file that is not in the backup": ({ entries, manifest }) => {
+      const library = JSON.parse(entries.get("data/library.json").toString("utf8"));
+      library.push({ id: "ghost", name: "Ghost", image: "imported/ghost.png" });
+      entries.set("data/library.json", Buffer.from(`${JSON.stringify(library, null, 2)}\n`));
+      assert.ok(manifest.archive.inventory.files.some((file) => file.path === "library.json"));
+    },
+    "Windows reserved name": ({ entries, manifest }) => {
+      entries.set("data/imported/CON.png", png);
+      manifest.archive.inventory.files.push({ path: "imported/CON.png", size: 0, sha256: "0".repeat(64) });
+      manifest.archive.inventory.files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+    },
+    "manifest from a future version": ({ manifest }) => { manifest.version = 2; },
+    "encrypted archive": ({ manifest }) => { manifest.encryption = { name: "future" }; },
+    "secrets envelope with other KDF parameters": ({ entries }) => {
+      const envelope = JSON.parse(entries.get(SECRETS_ENTRY).toString("utf8"));
+      envelope.kdf.N = 2 ** 20;
+      entries.set(SECRETS_ENTRY, Buffer.from(`${JSON.stringify(envelope, null, 2)}\n`));
+    },
+  };
+
+  const expectedCodes = {
+    "manifest from a future version": "backup_unsupported",
+    "encrypted archive": "backup_unsupported",
+    "secrets envelope with other KDF parameters": "backup_unsupported",
+  };
+  const expectedReasons = {
+    "data entry not in the manifest": /not listed in the manifest: data\/imported\/extra\.png/,
+    "listed file missing": /missing entry: data\/imported\/a\.png/,
+    "wrong hash, same size": /checksum mismatch: data\/imported\/sub\/b\.jpg/,
+    "size differs from the manifest": /size does not match the manifest/,
+    "unknown top-level entry": /not listed in the manifest: notes\/readme\.png/,
+    "path traversal": /invalid relative path|unsafe entry name/,
+    "symlink entry": /not a regular file/,
+    "deflated entry": /compressed entry/,
+    "encrypted entry": /encrypted|size mismatch/,
+    "case-insensitive duplicate": /duplicate entry/,
+    "settings/config.json changed after export": /settings\/config\.json does not match the manifest/,
+    "catalog cites a media file that is not in the backup": /Referenced media is absent from inventory: imported\/ghost\.png/,
+    "Windows reserved name": /reserved_name/,
+    "manifest from a future version": /unsupported backup version/,
+    "encrypted archive": /encrypted backups are not supported/,
+    "secrets envelope with other KDF parameters": /key derivation/,
+  };
+  const all = [...Object.entries(cases).map(([label, mutate]) => [label, mutate, false]), ...Object.entries(resynced).map(([label, mutate]) => [label, mutate, true])];
+  for (const [label, mutate, resync] of all) {
+    const file = await forgeBackup(zip, path.join(forged, `${label.replace(/[^a-z]+/gi, "-")}.zip`), mutate, { resync });
+    const settingsArgs = label.includes("KDF") ? ["--settings", "apply", "--passphrase-stdin"] : [];
+    const { code, stdout, stderr } = await runImport(["--from", file, "--to", target, "--replace", "--root", base, ...settingsArgs], {
+      cwd: base,
+      stdin: Readable.from([Buffer.from(`${sentinelSettings().passphrase}\n`)]),
+    });
+    assert.equal(code, IMPORT_DATA_EXIT.invalid, `${label}: ${stderr}`);
+    assert.equal(stdout, "", label);
+    const error = errorOf(stderr);
+    assert.equal(error.code, expectedCodes[label] || "backup_invalid", `${label}: ${stderr}`);
+    assert.deepEqual(await treeOf(target), before, `${label}: target untouched`);
+    assert.deepEqual(await readdir(path.dirname(target)), ["data"], `${label}: no staging or before-import folder`);
+    assertNoSecrets(stderr, label);
+    assert.match(String(error.errors), expectedReasons[label], `${label}: ${JSON.stringify(error.errors)}`);
+  }
+  assert.ok(!(await exists(path.join(base, ".env"))), "no settings were written");
+  assert.ok(!(await exists(path.join(base, "evil.png"))) && !(await exists(path.join(path.dirname(base), "evil.png"))));
+});
+
+test("extractBackup removes its folder on abort and refuses an existing folder", async (t) => {
+  const { base, zip } = await makeBackup(t);
+  const existing = path.join(base, "existing");
+  await mkdir(existing);
+  await rejectsWith(extractBackup({ from: zip, targetDir: existing }), "invalid_request");
+  assert.ok(await exists(existing));
+
+  const controller = new AbortController();
+  const targetDir = path.join(base, "staging", "data");
+  let seen = 0;
+  await rejectsWith(extractBackup({
+    from: zip,
+    targetDir,
+    signal: controller.signal,
+    onProgress: (state) => { if (state.doneFiles >= 2) { seen += 1; controller.abort(); } },
+  }), "cancelled");
+  assert.ok(seen > 0);
+  assert.ok(!(await exists(targetDir)));
+
+  const done = await extractBackup({ from: zip, targetDir });
+  assert.equal(done.files, done.inventory.files.length);
+  assert.equal(done.bytes, done.manifest.archive.bytes);
+  assert.deepEqual(done.historicalMissing, []);
+});
+
+test("import-data refuses a target in use by a live process, a full disk and an unpacked backup folder", async (t) => {
+  const { base, zip } = await makeBackup(t);
+  const target = await makeTarget(base);
+  const leases = path.join(target, ".google-drive", "archive-coordination", "leases");
+  await mkdir(leases, { recursive: true });
+  const owner = randomUUID();
+  await writeFile(path.join(leases, `${owner}.json`), JSON.stringify({ kind: "writer", pid: process.pid, owner, createdAt: Date.now(), generation: null }));
+  const before = await treeOf(target);
+  let run = await runImport(["--from", zip, "--to", target, "--replace"], { cwd: base });
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(errorOf(run.stderr).code, "archive_maintenance");
+  assert.deepEqual(await treeOf(target), before);
+
+  // A lease of a dead process does not block.
+  await writeFile(path.join(leases, `${owner}.json`), JSON.stringify({ kind: "writer", pid: 2 ** 31 - 2, owner, createdAt: Date.now(), generation: null }));
+  const maintenance = path.join(target, ".google-drive", "archive-coordination", "maintenance.json");
+  await writeFile(maintenance, JSON.stringify({ kind: "maintenance", pid: process.pid, owner: randomUUID(), createdAt: Date.now(), recovery: false }));
+  run = await runImport(["--from", zip, "--to", target, "--replace"], { cwd: base });
+  assert.equal(errorOf(run.stderr).code, "archive_maintenance");
+
+  const fresh = path.join(base, "fresh");
+  run = await runImport(["--from", zip, "--to", fresh], { cwd: base, statfs: async () => ({ bavail: 1024, bsize: 4096 }) });
+  assert.equal(run.code, 1);
+  const space = errorOf(run.stderr);
+  assert.equal(space.code, "insufficient_space");
+  assert.ok(space.requiredBytes > space.availableBytes);
+  assert.ok(!(await exists(fresh)));
+  assert.deepEqual((await readdir(base)).filter((name) => name.startsWith(".fresh")), []);
+
+  const unpacked = path.join(base, "unpacked");
+  await mkdir(path.join(unpacked, "data"), { recursive: true });
+  await writeFile(path.join(unpacked, "backup.json"), "{}");
+  run = await runImport(["--from", unpacked, "--to", fresh], { cwd: base });
+  assert.equal(run.code, IMPORT_DATA_EXIT.invalid);
+  const usage = errorOf(run.stderr);
+  assert.equal(usage.code, "usage");
+  assert.equal(usage.from, path.join(unpacked, "data"));
+  assert.ok(usage.message.includes(path.join(unpacked, "data")));
+});
+
+// ---------------------------------------------------------------- settings
+
+test("--settings apply writes only the chosen groups to .env after the data, reports shadowed keys and never prints a secret", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip } = await makeBackup(t, { settings: sentinel });
+  const target = await makeTarget(base);
+  const root = path.join(base, "checkout");
+  await mkdir(root);
+  await writeFile(path.join(root, ".env"), "# my settings\nEXISTING=1\nOPENAI_IMAGE_MODEL=old-model\n");
+  const env = { OPENAI_IMAGE_MODEL: "process-model", AI_PROVIDER: "openai" };
+
+  const { result: run, lines } = await withConsoleCapture(() => runImport(
+    ["--from", zip, "--to", target, "--replace", "--settings", "apply", "--settings-groups", "ai", "--root", root, "--passphrase-stdin", "--progress"],
+    { cwd: base, env, stdin: Readable.from([Buffer.from(`${sentinel.passphrase}\n`)]) },
+  ));
+  assert.equal(run.code, IMPORT_DATA_EXIT.ok, run.stderr);
+  const summary = JSON.parse(run.stdout);
+  assert.deepEqual(summary.settings, { applied: ["ai"], skipped: [], shadowed: ["OPENAI_IMAGE_MODEL"] });
+  assert.equal(summary.source.kind, "backup");
+  const written = await readFile(path.join(root, ".env"), "utf8");
+  assert.match(written, /^# my settings$/m);
+  assert.match(written, /^EXISTING=1$/m);
+  assert.match(written, /^AI_PROVIDER=openai$/m);
+  assert.match(written, /^OPENAI_IMAGE_MODEL=gpt-image-sentinel-model$/m);
+  assert.match(written, new RegExp(`^OPENAI_API_KEY=${sentinel.secrets.OPENAI_API_KEY}$`, "m"));
+  assert.doesNotMatch(written, /CLOUDFLARE_R2_|GOOGLE_DRIVE_/);
+  for (const text of [run.stdout, run.stderr, lines.join("\n")]) assertNoSecrets(text, "output");
+  assert.ok((await validateArchive(target, await buildArchiveInventory(target))).valid);
+
+  // Default groups: every group the backup has.
+  const again = await runImport(
+    ["--from", zip, "--to", target, "--replace", "--settings", "apply", "--root", root, "--passphrase-stdin"],
+    { cwd: base, env: {}, stdin: Readable.from([Buffer.from(`${sentinel.passphrase}\n`)]), now: () => new Date("2027-01-01T00:00:00Z") },
+  );
+  assert.equal(again.code, IMPORT_DATA_EXIT.ok, again.stderr);
+  assert.deepEqual(JSON.parse(again.stdout).settings, { applied: ["ai", "google-drive", "cloudflare-r2"], skipped: [], shadowed: [] });
+  const all = await readFile(path.join(root, ".env"), "utf8");
+  assert.match(all, new RegExp(`^CLOUDFLARE_R2_SECRET_ACCESS_KEY=${sentinel.secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY}$`, "m"));
+  assert.match(all, /^GOOGLE_DRIVE_FOLDER_ID=SentinelFolder_123$/m);
+  assertNoSecrets(again.stdout + again.stderr, "second import output");
+});
+
+test("--settings apply: a wrong or missing passphrase changes nothing; managed mode and folder sources are refused", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip, dataDir } = await makeBackup(t, { settings: sentinel });
+  const target = await makeTarget(base);
+  const before = await treeOf(target);
+  const root = path.join(base, "checkout");
+  await mkdir(root);
+
+  let run = await runImport(["--from", zip, "--to", target, "--replace", "--settings", "apply", "--root", root, "--passphrase-stdin"], {
+    cwd: base, stdin: Readable.from([Buffer.from("a wrong passphrase here\n")]),
+  });
+  assert.equal(run.code, IMPORT_DATA_EXIT.invalid, run.stderr);
+  assert.equal(errorOf(run.stderr).code, "passphrase_invalid");
+  assert.deepEqual(await treeOf(target), before);
+  assert.deepEqual(await readdir(path.dirname(target)), ["data"]);
+  assert.ok(!(await exists(path.join(root, ".env"))));
+  assertNoSecrets(run.stderr, "wrong passphrase");
+
+  run = await runImport(["--from", zip, "--to", target, "--replace", "--settings", "apply", "--root", root], { cwd: base });
+  assert.equal(run.code, IMPORT_DATA_EXIT.invalid);
+  assert.equal(errorOf(run.stderr).code, "passphrase_required");
+  assert.deepEqual(await treeOf(target), before);
+
+  const fresh = path.join(base, "fresh");
+  run = await runImport(["--from", zip, "--to", fresh, "--settings", "apply", "--root", root, "--passphrase-stdin"], {
+    cwd: base, env: { WARDROBE_MANAGED_CONFIG: "1" }, stdin: Readable.from([Buffer.from(`${sentinel.passphrase}\n`)]),
+  });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).code, "managed_by_desktop");
+  assert.ok(!(await exists(fresh)));
+
+  run = await runImport(["--from", dataDir, "--to", fresh, "--settings", "apply"], { cwd: base });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).code, "invalid_request");
+  assert.equal(errorOf(run.stderr).reason, "settings_need_backup");
+
+  run = await runImport(["--from", zip, "--to", fresh, "--settings", "maybe"], { cwd: base });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).reason, "invalid_settings_mode");
+  run = await runImport(["--from", zip, "--to", fresh, "--settings", "apply", "--settings-groups", "ai,nope"], { cwd: base });
+  assert.equal(errorOf(run.stderr).reason, "invalid_settings_groups");
+  assert.ok(!(await exists(fresh)));
+});
+
+test("a settings write that fails after the data is in place exits 0 with write_failed", async (t) => {
+  const settings = { config: sentinelSettings().config, secrets: {}, passphrase: null };
+  const { base, zip } = await makeBackup(t, { settings });
+  const fresh = path.join(base, "fresh");
+  const missingRoot = path.join(base, "no-such-checkout");
+  const run = await runImport(["--from", zip, "--to", fresh, "--settings", "apply", "--root", missingRoot], { cwd: base });
+  assert.equal(run.code, IMPORT_DATA_EXIT.ok, run.stderr);
+  const summary = JSON.parse(run.stdout);
+  assert.deepEqual(summary.settings.applied, []);
+  assert.deepEqual(summary.settings.skipped, [
+    { group: "ai", reason: "write_failed" },
+    { group: "google-drive", reason: "write_failed" },
+    { group: "cloudflare-r2", reason: "write_failed" },
+  ]);
+  assert.ok(summary.warnings.some((line) => line.includes("settings could not be written")));
+  assert.ok(await exists(path.join(fresh, "library.json")));
+});
+
+test("settings/config.json tampering: a hash mismatch is backup_invalid; a resynced manifest breaks the AAD; renamed secrets are refused", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip } = await makeBackup(t, { settings: sentinel });
+  const tamper = ({ entries }) => {
+    entries.set(CONFIG_ENTRY, Buffer.from(entries.get(CONFIG_ENTRY).toString("utf8").replace("sentinel-bucket", "attacker-bucket")));
+  };
+  const plain = await forgeBackup(zip, path.join(base, "plain.zip"), tamper);
+  await rejectsWith(inspectBackup({ from: plain }), "backup_invalid");
+  await rejectsWith(readBackupSettings({ from: plain, passphrase: sentinel.passphrase }), "backup_invalid");
+
+  const resynced = await forgeBackup(zip, path.join(base, "resynced.zip"), tamper, { resync: true });
+  const summary = await inspectBackup({ from: resynced });
+  assert.equal(summary.settings.passphrase, "required");
+  assert.equal(summary.settings.config.CLOUDFLARE_R2_BUCKET, "attacker-bucket", "without the passphrase the change is not detectable");
+  await rejectsWith(inspectBackup({ from: resynced, passphrase: sentinel.passphrase }), "passphrase_invalid");
+  await rejectsWith(readBackupSettings({ from: resynced, passphrase: sentinel.passphrase }), "passphrase_invalid");
+
+  const renamed = await forgeBackup(zip, path.join(base, "renamed.zip"), ({ manifest }) => {
+    manifest.settings.secrets.names = manifest.settings.secrets.names.filter((name) => name !== "GOOGLE_DRIVE_CLIENT_SECRET");
+  });
+  await rejectsWith(readBackupSettings({ from: renamed, passphrase: sentinel.passphrase }), "backup_invalid");
+});
+
+test("readBackupSettings reads a folder with backup.json and settings/* like the zip, and applySettingsToEnvFile handles groups", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip } = await makeBackup(t, { settings: sentinel });
+  const fromZip = await readBackupSettings({ from: zip, passphrase: sentinel.passphrase });
+  assert.deepEqual(fromZip.secrets, Object.fromEntries(Object.entries(sentinel.secrets).sort(([a], [b]) => (a < b ? -1 : 1))));
+  assert.deepEqual(fromZip.config, Object.fromEntries(Object.entries(sentinel.config).sort(([a], [b]) => (a < b ? -1 : 1))));
+  assert.deepEqual(fromZip.invalid, []);
+  await rejectsWith(readBackupSettings({ from: zip }), "passphrase_required");
+  assert.deepEqual((await readBackupSettings({ from: zip, includeSecrets: false })).secrets, {});
+
+  const meta = path.join(base, "meta");
+  await mkdir(path.join(meta, "settings"), { recursive: true });
+  const entries = await readBackupEntries(zip);
+  for (const name of [MANIFEST_ENTRY, CONFIG_ENTRY, SECRETS_ENTRY]) await writeFile(path.join(meta, ...name.split("/")), entries.get(name));
+  const fromFolder = await readBackupSettings({ from: meta, passphrase: sentinel.passphrase });
+  assert.deepEqual({ config: fromFolder.config, secrets: fromFolder.secrets }, { config: fromZip.config, secrets: fromZip.secrets });
+  await writeFile(path.join(meta, "settings", "config.json"), "{}\n");
+  await rejectsWith(readBackupSettings({ from: meta, passphrase: sentinel.passphrase }), "backup_invalid");
+
+  const root = path.join(base, "checkout");
+  await mkdir(root);
+  const partial = await applySettingsToEnvFile({
+    root,
+    settings: { config: { AI_PROVIDER: "gemini", CLOUDFLARE_R2_BUCKET: "bucket-ok" }, secrets: {}, invalid: [{ key: "CLOUDFLARE_R2_PREFIX", reason: "invalid_value" }] },
+    groups: ["ai", "google-drive", "cloudflare-r2"],
+    env: {},
+  });
+  assert.deepEqual(partial.applied, ["ai"]);
+  assert.deepEqual(partial.skipped, [{ group: "google-drive", reason: "empty" }, { group: "cloudflare-r2", reason: "invalid" }]);
+  assert.deepEqual(partial.removed, []);
+  assert.match(partial.content, /^AI_PROVIDER=gemini$/m);
+  assert.doesNotMatch(await readFile(path.join(root, ".env"), "utf8"), /CLOUDFLARE/);
+  // A value that would inject another line is never written.
+  const injected = await applySettingsToEnvFile({ root, settings: { config: { OPENAI_IMAGE_MODEL: "x\nOPENAI_API_KEY=stolen" }, secrets: {} }, groups: ["ai"], env: {} });
+  assert.deepEqual(injected.skipped, [{ group: "ai", reason: "invalid" }]);
+  assert.equal(injected.content, null);
+  await rejectsWith(applySettingsToEnvFile({ root, settings: fromZip, groups: ["ai"], env: { WARDROBE_MANAGED_CONFIG: "true" } }), "managed_by_desktop");
+  const nothing = await applySettingsToEnvFile({ root, settings: fromZip, groups: [], env: {} });
+  assert.deepEqual(nothing, { applied: [], skipped: [], shadowed: [], content: null, removed: [] });
+});
+
+// ---------------------------------------------------------------- backup-inspect
+
+test("backup-inspect: summary without, with a correct and with a wrong passphrase", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip, dataDir } = await makeBackup(t, { settings: sentinel });
+  let run = await runInspect(["--from", zip], { cwd: base });
+  assert.equal(run.code, 0, run.stderr);
+  const summary = JSON.parse(run.stdout);
+  assert.equal(summary.ok, true);
+  assert.match(summary.backup.backupId, /^[0-9a-f-]{36}$/);
+  assert.equal(summary.backup.source, "cli");
+  assert.equal(summary.backup.appVersion, "0.0.0");
+  const inventory = await buildArchiveInventory(dataDir);
+  assert.deepEqual(summary.archive, {
+    files: inventory.files.length,
+    bytes: inventory.files.reduce((total, file) => total + file.size, 0),
+    archiveGeneration: 3,
+    aiMode: "prod",
+  });
+  assert.deepEqual(summary.settings.config, Object.fromEntries(Object.entries(sentinel.config).sort(([a], [b]) => (a < b ? -1 : 1))));
+  assert.deepEqual(summary.settings.secretNames, Object.keys(sentinel.secrets).sort());
+  assert.equal(summary.settings.passphrase, "required");
+  assert.deepEqual(summary.settings.invalid, []);
+  assertNoSecrets(run.stdout + run.stderr, "inspect");
+
+  run = await runInspect(["--from", zip, "--passphrase-stdin"], { cwd: base, stdin: Readable.from([Buffer.from(`${sentinel.passphrase}\n`)]) });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(JSON.parse(run.stdout).settings.passphrase, "valid");
+  assertNoSecrets(run.stdout + run.stderr, "inspect with passphrase");
+
+  run = await runInspect(["--from", zip, "--passphrase-stdin"], { cwd: base, stdin: Readable.from([Buffer.from("not the passphrase!!\n")]) });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).code, "passphrase_invalid");
+
+  run = await runInspect([], { cwd: base });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).reason, "missing_from");
+  run = await runInspect(["--from", zip, "--bogus-secret-value"], { cwd: base });
+  assert.equal(run.code, 2);
+  assert.ok(!run.stderr.includes("bogus-secret-value"), "argv is never echoed");
+  run = await runInspect(["--from", path.join(base, "missing.zip")], { cwd: base });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).reason, "source_missing");
+  run = await runInspect(["--from", dataDir], { cwd: base });
+  assert.equal(errorOf(run.stderr).reason, "source_invalid");
+
+  // A backup without settings, and one whose configuration holds an invalid value.
+  const bare = await makeBackup(t);
+  assert.equal((await inspectBackup({ from: bare.zip })).settings, null);
+  const bad = await forgeBackup(zip, path.join(base, "bad-value.zip"), ({ entries, manifest }) => {
+    const document = JSON.parse(entries.get(CONFIG_ENTRY).toString("utf8"));
+    document.values.OPENAI_IMAGE_MODEL = "model # comment";
+    entries.set(CONFIG_ENTRY, Buffer.from(`${JSON.stringify(document, null, 2)}\n`));
+    entries.delete(SECRETS_ENTRY);
+    manifest.settings.secrets = null;
+  }, { resync: true });
+  const badSummary = await inspectBackup({ from: bad });
+  assert.deepEqual(badSummary.settings.invalid, [{ key: "OPENAI_IMAGE_MODEL", reason: "invalid_value" }]);
+  assert.equal(badSummary.settings.config.OPENAI_IMAGE_MODEL, undefined);
+  assert.equal(badSummary.settings.passphrase, "not_needed");
+  const fresh = path.join(base, "fresh-bad");
+  const root = path.join(base, "checkout-bad");
+  await mkdir(root);
+  const applied = await runImport(["--from", bad, "--to", fresh, "--settings", "apply", "--root", root], { cwd: base });
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.deepEqual(JSON.parse(applied.stdout).settings, { applied: ["google-drive", "cloudflare-r2"], skipped: [{ group: "ai", reason: "invalid" }], shadowed: [] });
+});
+
+test("backup-inspect --settings-out works only in managed mode, writes a new owner-only file and keeps secrets off stdout", async (t) => {
+  const sentinel = sentinelSettings();
+  const { base, zip } = await makeBackup(t, { settings: sentinel });
+  const out = path.join(base, "settings-out.json");
+  const stdin = () => Readable.from([Buffer.from(`${sentinel.passphrase}\n`)]);
+
+  let run = await runInspect(["--from", zip, "--passphrase-stdin", "--settings-out", out], { cwd: base, stdin: stdin() });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).code, "invalid_request");
+  assert.ok(!(await exists(out)));
+
+  const managed = { WARDROBE_MANAGED_CONFIG: "1" };
+  run = await runInspect(["--from", zip, "--settings-out", out], { cwd: base, env: managed });
+  assert.equal(run.code, 2);
+  assert.equal(errorOf(run.stderr).code, "passphrase_required");
+  assert.ok(!(await exists(out)));
+  run = await runInspect(["--from", zip, "--passphrase-stdin", "--settings-out", out], { cwd: base, env: managed, stdin: Readable.from([Buffer.from("wrong passphrase value\n")]) });
+  assert.equal(errorOf(run.stderr).code, "passphrase_invalid");
+  assert.ok(!(await exists(out)));
+
+  const { result, lines } = await withConsoleCapture(() => runInspect(["--from", zip, "--passphrase-stdin", "--settings-out", out], { cwd: base, env: managed, stdin: stdin() }));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).settings.passphrase, "valid");
+  for (const text of [result.stdout, result.stderr, lines.join("\n")]) assertNoSecrets(text, "inspect --settings-out output");
+  const written = JSON.parse(await readFile(out, "utf8"));
+  assert.deepEqual(Object.keys(written), ["config", "secrets"]);
+  assert.deepEqual(written.secrets, Object.fromEntries(Object.entries(sentinel.secrets).sort(([a], [b]) => (a < b ? -1 : 1))));
+  assert.equal(written.config.CLOUDFLARE_R2_BUCKET, "sentinel-bucket");
+  if (process.platform !== "win32") assert.equal((await stat(out)).mode & 0o777, 0o600);
+
+  run = await runInspect(["--from", zip, "--passphrase-stdin", "--settings-out", out], { cwd: base, env: managed, stdin: stdin() });
+  assert.equal(run.code, 3);
+  assert.equal(errorOf(run.stderr).code, "target_exists");
+});
+
+test("server.mjs dispatches backup-inspect and import-data from a zip", async (t) => {
+  const { base, zip } = await makeBackup(t);
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith("WARDROBE_")) delete env[key];
+  const run = (args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repoRoot, "scripts", "server.mjs"), ...args], { cwd: base, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("exit", (code) => resolve({ code, stdout, stderr }));
+  });
+  const inspect = await run(["backup-inspect", "--from", zip]);
+  assert.equal(inspect.code, 0, inspect.stderr);
+  assert.equal(JSON.parse(inspect.stdout).archive.archiveGeneration, 3);
+  const help = await run(["backup-inspect", "--help"]);
+  assert.match(help.stdout, /backup-inspect --from <file\.zip>/);
+  const target = path.join(base, "imported");
+  const imported = await run(["import-data", "--from", zip, "--to", target]);
+  assert.equal(imported.code, 0, imported.stderr);
+  assert.equal(JSON.parse(imported.stdout).source.kind, "backup");
+  const usage = await run(["--help"]);
+  assert.match(usage.stdout, /backup-inspect/);
+});

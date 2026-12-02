@@ -466,6 +466,33 @@ export async function ensureArchiveRecovered(dataDir) {
   finally { if (recoveryPending.get(root) === task) recoveryPending.delete(root); }
 }
 
+/**
+ * Read-only view of who is using an archive root, for commands that run
+ * without the coordinator (`import-data` on a folder a server might still
+ * use): `{ maintenance, writers }` where `maintenance` is true when a
+ * maintenance record of a live process exists and `writers` counts the writer
+ * leases of live processes. Creates nothing; unreadable records are ignored.
+ */
+export async function archiveActivity(dataDir) {
+  const paths = controlPaths(dataDir);
+  let maintenance = false;
+  try {
+    const record = await readRecord(paths.maintenance, "maintenance");
+    maintenance = Boolean(record && processAlive(record.pid));
+  } catch { /* unreadable control state: not proof of a live owner */ }
+  let names = [];
+  try { names = await readdir(paths.leases); } catch { /* no lease directory */ }
+  let writers = 0;
+  for (const name of names) {
+    if (!/^[a-f0-9-]{36}\.json$/i.test(name)) continue;
+    try {
+      const lease = await readRecord(path.join(paths.leases, name), "writer");
+      if (lease && processAlive(lease.pid)) writers += 1;
+    } catch { /* unreadable lease record */ }
+  }
+  return { maintenance, writers };
+}
+
 export function archiveMaintenanceStatus(dataDir) {
   const paths = controlPaths(dataDir);
   return readRecord(paths.maintenance, "maintenance").then((maintenance) => ({ active: Boolean(maintenance) }))
