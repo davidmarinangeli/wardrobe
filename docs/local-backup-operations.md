@@ -60,7 +60,7 @@ Tray / menu bar icon › **Settings…** › **Storage** › **Export backup**: 
 
 ## 4. Import
 
-An import **replaces the whole archive** of the target installation with the backup's content; it never merges. The previous data folder is kept next to it as `<data>.before-import-<timestamp>` (delete it yourself once you are happy). An imported archive always gets a higher archive generation than the one it replaces, so tabs that were open reload it.
+An import **replaces the whole archive** of the target installation with the backup's content; it never merges. From the command line and the desktop app the previous data folder is kept next to it as `<data>.before-import-<timestamp>` (delete it yourself once you are happy); the web import keeps no copy once it has committed (export a backup first if you may want the current archive back). An imported archive always gets a higher archive generation than the one it replaces, so tabs that were open reload it.
 
 ### Command line (web installation)
 
@@ -79,7 +79,7 @@ node scripts/server.mjs import-data --from ~/Backups/wardrobe.zip --to data --re
 
 ### Desktop app
 
-Tray / menu bar icon › **Settings…** › **Storage** › **Import existing data** › **Import backup file…**. The panel shows what the backup holds and its non-secret settings key by key; tick the setting groups to apply (none is ticked by default) and enter the passphrase if a chosen group has keys. The app stops its server, imports, applies the settings to its configuration and keychain, and starts again. Over an existing wardrobe it asks you to confirm **Replace**.
+Tray / menu bar icon › **Settings…** › **Storage** › **Import existing data** › **Import backup file…**. The panel shows what the backup holds and its non-secret settings key by key; tick the setting groups to apply (none is ticked by default) and, when the backup carries keys and you tick any group, enter its passphrase (the keys are read together; only the ticked groups are applied). The app stops its server, imports, applies the settings to its configuration and keychain, and starts again. Over an existing wardrobe it asks you to confirm **Replace**.
 
 ### From the web UI (server running)
 

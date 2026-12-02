@@ -392,6 +392,38 @@ test("cancel up to ready removes the staging; startup removes stagings without a
   assert.deepEqual(await importFolder(dataDir), []);
 });
 
+test("a confirmation racing a cancel or a shutdown never starts the import job", async (t) => {
+  for (const race of ["cancel-first", "stop-first", "stop-while-confirming"]) {
+    const dataDir = path.join(await tempDir(t), "data");
+    await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+    const before = await buildArchiveInventory(dataDir);
+    const backup = await makeBackupZip(t);
+    let jobs = 0;
+    let gate = null;
+    const statfs = async () => { await gate; return { bavail: 1e9, bsize: 4096 }; };
+    const manager = makeManager(t, dataDir, { statfs, testHooks: { beforeMaintenance: () => { jobs += 1; } } });
+    const ready = await uploadReady(manager, backup);
+    const confirm = () => manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+    if (race === "stop-while-confirming") {
+      // The confirmation waits in its checks while the server closes.
+      let release;
+      gate = new Promise((resolve) => { release = resolve; });
+      const confirming = confirm();
+      await manager.stop();
+      release();
+      await assert.rejects(confirming, { code: "sync_conflict" }, race);
+    } else {
+      const withdrawing = race === "cancel-first" ? manager.cancel({ importId: ready.importId }) : manager.stop();
+      await assert.rejects(confirm(), { code: "sync_conflict" }, race);
+      await withdrawing;
+    }
+    await manager.settled();
+    assert.equal(jobs, 0, race);
+    assert.deepEqual(await buildArchiveInventory(dataDir), before, race);
+    assert.deepEqual(await importFolder(dataDir), [], race);
+  }
+});
+
 test("the default recovery creates nothing when there is no journal", async (t) => {
   const dataDir = path.join(await tempDir(t), "data");
   await seedPopulated(dataDir, { count: 1, tag: "x" });

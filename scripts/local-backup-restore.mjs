@@ -435,6 +435,9 @@ export function createLocalBackupImportManager({
     if (!entry || entry.importId !== importId) throw new LocalBackupError("sync_conflict");
     if (confirming || ACTIVE_STAGES.includes(entry.stage)) throw new LocalBackupError("import_running");
     if (entry.stage !== "ready") throw new LocalBackupError("sync_conflict");
+    // A cancel or a shutdown that already started is deleting this staging.
+    const withdrawn = () => stopping || entry.cancelled || current !== entry;
+    if (withdrawn()) throw new LocalBackupError("sync_conflict");
     confirming = true;
     try {
       if (!validToken(entry, actionToken)) {
@@ -460,12 +463,19 @@ export function createLocalBackupImportManager({
         if (read.manifest.backupId !== entry.backup.backupId) throw new LocalBackupError("backup_invalid", { errors: ["The backup metadata changed after the preview"] });
         values = { config: read.config, secrets: read.secrets, invalid: read.invalid };
       }
+      // `stop()` does not wait for a confirmation in progress: checked again
+      // right before the job starts, with no await in between.
+      if (withdrawn()) throw new LocalBackupError("sync_conflict");
       const token = entry.token;
       entry.token = null; // single use
       entry.stage = "swapping";
       entry.transfer = null;
       entry.promise = runImport(entry, { token, groups, values });
       return { status: "running", importId: entry.importId };
+    } catch (error) {
+      // The staging went away under the checks (cancel, shutdown): not an internal error.
+      if (withdrawn()) throw new LocalBackupError("sync_conflict", {}, { cause: error });
+      throw error;
     } finally {
       confirming = false;
     }
