@@ -196,3 +196,13 @@ button.icon-button:hover { color: var(--text); background: var(--border); }
 .markdown p, .markdown ul, .markdown ol { margin: 6px 0; }
 .markdown ul, .markdown ol { padding-left: 20px; }
 progress { width: 100%; height: 8px; accent-color: var(--accent); }
+
+/* Local backup (Storage › Export backup, Import existing data) */
+.passphrase { display: grid; gap: 8px; }
+.backup-progress { display: grid; gap: 4px; }
+.backup-progress p { margin: 0; font-variant-numeric: tabular-nums; }
+.backup-preview .facts { margin: 0; }
+.backup-group { display: grid; gap: 4px; padding-top: 6px; }
+.backup-group + .backup-group { border-top: 1px solid var(--border); }
+.backup-values { font-size: 12.5px; word-break: break-all; }
+.backup-group .error { margin: 0; }

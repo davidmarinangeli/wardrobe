@@ -206,14 +206,54 @@ Cloudflare R2, then Remote access. It replaces `.env` editing:
   has its own keychain entries and suggests the prefix `wardrobe-dev`: never
   point both builds at the same bucket and prefix. Guide:
   [docs/cloudflare-r2-operations.md](../docs/cloudflare-r2-operations.md).
-- **Import existing data…** runs `import-data` (Feature 02) with the sidecar's
-  Node while the server is stopped, then starts it again.
+- **Import data folder…** runs `import-data` (Feature 02) with the sidecar's
+  Node while the server is stopped, then starts it again. **Export backup…**
+  and **Import backup file…** handle backup files (see below).
 - **Remote access** drives `tailscale serve --bg --https=443
   http://127.0.0.1:<port>` and passes the machine's `*.ts.net` name to the
   server in `--allowed-hosts`; it shows the URL, a QR code and a health check
   through the tailnet. User guide: [docs/tailscale-remote-access.md](../docs/tailscale-remote-access.md).
   `WARDROBE_DESKTOP_TAILSCALE=<path>` overrides where the Tailscale CLI is
   looked for.
+
+### Backup file export and import
+
+Settings › Storage has two cards for local backup files
+(`wardrobe-backup-<date>.zip`, the format of
+[docs/local-backup-implementation.md](../docs/local-backup-implementation.md);
+the same file imports in the web app and the CLI):
+
+- **Export backup** asks where to save the file (native Save dialog, which
+  confirms an overwrite) and runs `export-data --source desktop --force
+  --progress` with the sidecar's Node while the server keeps running. The
+  CLI gets the server's own environment (`build_env` with `config.json` and,
+  only when the keys are exported, the keychain values), so it collects the
+  portable settings by their variable names. "Include settings" adds the
+  provider, models and the Google Drive / Cloudflare R2 destinations; "Include
+  API keys and tokens" adds the keys encrypted with a passphrase (12 to 1024
+  characters, typed twice), which goes to the CLI on stdin and is never
+  stored. The result lists setting names, never values.
+- **Import backup file…** first runs `backup-inspect` (server still running)
+  and shows the backup's date, version, size, AI mode, its non-secret
+  settings and the names of its keys, with one checkbox per group (AI,
+  Google Drive, Cloudflare R2; unticked by default). A group that cannot be
+  applied here (for example an unknown provider) is disabled with the reason.
+  On **Import**, chosen groups are read with `backup-inspect
+  --passphrase-stdin --settings-out <file>` (a random file in
+  `<config dir>/backup-settings/`, read and deleted at once) and checked
+  against `config.json` (`backup::plan_settings`): a wrong passphrase or a
+  refused group changes nothing and the card stays open. Then the server
+  stops, `import-data --from <zip> --settings skip --progress` replaces the
+  data directory (Replace as for folders), the chosen groups are written to
+  `config.json` and the keychain one at a time (`backup::apply_settings`; a
+  keychain error on one group leaves the others applied and is reported),
+  and the server starts again with them. Google Drive must be connected
+  again and the Cloudflare R2 backup turned on again in Wardrobe › Settings ›
+  Cloud backup: no sync restarts by itself after an import.
+- Progress comes from the CLI's `--progress` lines (`backup-progress`
+  events). A subcommand that prints nothing for 5 minutes is stopped
+  (`IMPORT_IDLE_TIMEOUT`; the CLI prints a line at least every 5 s), with a
+  6 hour ceiling. One export or import runs at a time.
 
 ### Cloud backup (Cloudflare R2)
 
@@ -303,8 +343,9 @@ cd src-tauri && cargo test       # config, secrets (keyring mock store), sidecar
                                  # storage, updater state machine (mocked updater),
                                  # Tailscale status/serve parsing (fixtures in
                                  # src-tauri/fixtures/tailscale, scripted CLI);
-                                 # lifecycle and import-data tests run the
-                                 # real server with node from PATH and the root dist/
+                                 # lifecycle, import-data and local backup tests
+                                 # run the real server with node from PATH and
+                                 # the root dist/
 ```
 
 CI (`.github/workflows/desktop.yml`) runs `desktop-smoke` (prepare, then the

@@ -15,9 +15,10 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
+use crate::backup::{ExportOptions, ImportResponse, ImportSettingsChoice, InspectView};
 use crate::config::{ConfigPatch, DesktopConfig};
 use crate::secrets::{self, SecretStatus};
-use crate::sidecar::{self, Health, ImportOutcome, LogLine, ServerState};
+use crate::sidecar::{self, ExportOutcome, Health, LogLine, ServerState};
 use crate::storage::{self, CacheStatus};
 use crate::tailscale::{self, RemoteHealth, RemoteStatus};
 use crate::updates::{UpdateManager, UpdateStatus};
@@ -354,20 +355,112 @@ pub async fn server_health(app: AppHandle) -> Option<Health> {
     .flatten()
 }
 
-/// Imports an existing data folder into the data directory (`import-data`
-/// through the sidecar binary). The server is stopped meanwhile and started
-/// again afterwards. Exit 3 comes back as `targetPopulated`; the panel then
-/// offers to call again with `replace: true`.
+/// Imports a data folder or a backup file (`.zip`) into the data directory
+/// (`import-data` through the sidecar binary). The server is stopped
+/// meanwhile and started again afterwards. Exit 3 comes back as
+/// `targetPopulated`; the panel then offers to call again with `replace:
+/// true`. `settings` (backup files only): the settings groups to apply to
+/// `config.json` and the keychain after the import, and the passphrase when
+/// the backup carries keys; it is used for this call only and never stored.
+/// Progress arrives as `backup-progress` events.
 #[tauri::command]
 pub async fn data_import(
     app: AppHandle,
     from: String,
     replace: bool,
-) -> Result<ImportOutcome, String> {
+    settings: Option<ImportSettingsChoice>,
+) -> Result<ImportResponse, String> {
     let from = PathBuf::from(from.trim());
-    tauri::async_runtime::spawn_blocking(move || crate::import_data(&app, &from, replace))
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::import_data(&app, &from, replace, settings.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Exports the wardrobe to a backup file (`export-data`), with the settings
+/// and the keys (encrypted with `options.passphrase`) as chosen. The server
+/// keeps running. Progress arrives as `backup-progress` events; the result
+/// lists setting names, never values.
+#[tauri::command]
+pub async fn data_export(
+    app: AppHandle,
+    to: String,
+    options: ExportOptions,
+) -> Result<ExportOutcome, String> {
+    let to = PathBuf::from(to.trim());
+    tauri::async_runtime::spawn_blocking(move || crate::export_data(&app, &to, &options))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// What a backup file holds (`backup-inspect`, no passphrase): date, app
+/// version, files and size, AI mode, the non-secret settings and the names
+/// of its keys, grouped as the import card shows them.
+#[tauri::command]
+pub async fn backup_inspect(app: AppHandle, from: String) -> Result<InspectView, String> {
+    let from = PathBuf::from(from.trim());
+    tauri::async_runtime::spawn_blocking(move || crate::inspect_backup(&app, &from))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// A native file picker for a backup file (`.zip`), attached to the control
+/// window. `None` when the user cancels.
+#[tauri::command]
+pub async fn pick_backup_file(app: AppHandle) -> Result<Option<String>, String> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Choose a Wardrobe backup file")
+        .add_filter("Wardrobe backup", &["zip"]);
+    if let Some(window) = app.get_webview_window(windows::CONTROL) {
+        dialog = dialog.set_parent(&window);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
+        .await
+        .map_err(|e| e.to_string())?;
+    match picked {
+        None => Ok(None),
+        Some(path) => path
+            .into_path()
+            .map(|p| Some(p.display().to_string()))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// A native Save dialog for a new backup file, proposing `file_name`
+/// (`wardrobe-backup-<date>.zip`, made by the panel in local time). The
+/// dialog asks before overwriting. `None` when the user cancels.
+#[tauri::command]
+pub async fn pick_backup_destination(
+    app: AppHandle,
+    file_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Save the Wardrobe backup")
+        .add_filter("Wardrobe backup", &["zip"]);
+    if let Some(window) = app.get_webview_window(windows::CONTROL) {
+        dialog = dialog.set_parent(&window);
+    }
+    if let Some(name) = file_name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && !n.contains(['/', '\\']))
+    {
+        dialog = dialog.set_file_name(name);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| e.to_string())?;
+    match picked {
+        None => Ok(None),
+        Some(path) => path
+            .into_path()
+            .map(|p| Some(p.display().to_string()))
+            .map_err(|e| e.to_string()),
+    }
 }
 
 /// Sizes of `<cache>/transformers` and `<cache>/drapes`.

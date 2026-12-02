@@ -385,12 +385,417 @@ pub fn build_launch(inputs: LaunchInputs<'_>) -> LaunchSpec {
 }
 
 // ---------------------------------------------------------------------------
-// `import-data` (Feature 02 subcommand), run through the sidecar Node binary
+// One-shot subcommands (`import-data`, `export-data`, `backup-inspect`), run
+// through the sidecar Node binary
 // ---------------------------------------------------------------------------
 
-/// How long `import-data` may run before it is killed. Copying a large
-/// wardrobe takes a while; a hung process must not block the panel forever.
-pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A one-shot subcommand is killed when it prints nothing (no progress line,
+/// no other output) for this long. With `--progress` the CLI prints a line at
+/// least every 5 s while it works, so only a hung process gets here.
+pub const IMPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The ceiling for one subcommand however steadily it reports progress
+/// (a very large wardrobe on a slow disk still finishes well within it).
+pub const CLI_MAX_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// One `{"progress":{…}}` line of `--progress` on stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CliProgress {
+    /// `scanning`, `writing`, `extracting`, `verifying` or `placing`.
+    pub phase: String,
+    pub files: u64,
+    pub done_files: u64,
+    pub bytes: u64,
+    pub done_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct ProgressLine {
+    progress: CliProgress,
+}
+
+/// `Some` when `line` is a `{"progress":{…}}` line.
+pub fn parse_progress_line(line: &str) -> Option<CliProgress> {
+    let line = line.trim();
+    if !line.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<ProgressLine>(line)
+        .ok()
+        .map(|line| line.progress)
+}
+
+/// Splits stderr into its progress lines and the rest (the error line, or
+/// free text), so a progress line is never mistaken for an error.
+pub fn split_progress(stderr: &str) -> (Vec<CliProgress>, String) {
+    let mut progress = Vec::new();
+    let mut rest = String::new();
+    for line in stderr.lines() {
+        match parse_progress_line(line) {
+            Some(entry) => progress.push(entry),
+            None => {
+                rest.push_str(line);
+                rest.push('\n');
+            }
+        }
+    }
+    (progress, rest)
+}
+
+/// How a subcommand is run by [`run_cli`].
+pub struct CliOptions<'a> {
+    /// Written to stdin followed by a newline, then stdin is closed (the
+    /// passphrase for `--passphrase-stdin`). `None`: stdin is the null device.
+    pub stdin_line: Option<&'a str>,
+    pub cwd: Option<&'a Path>,
+    /// Killed after this long without any output line.
+    pub idle_timeout: Duration,
+    /// Killed after this long in any case.
+    pub max_duration: Duration,
+    /// Called on the calling thread for every progress line.
+    pub on_progress: Option<&'a dyn Fn(&CliProgress)>,
+}
+
+/// How a subcommand ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliEnd {
+    /// It exited by itself (`None`: killed by a signal).
+    Exited(Option<i32>),
+    /// Killed after `idle_timeout` without output.
+    Idle,
+    /// Killed after `max_duration`.
+    TooLong,
+}
+
+/// The end and output of a subcommand. `stderr` holds every line except the
+/// progress lines, which went to `on_progress`.
+#[derive(Debug, Clone)]
+pub struct CliRun {
+    pub end: CliEnd,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// At most this much of stdout and of the non-progress stderr is kept.
+const CLI_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+fn push_limited(text: &mut String, line: &str) {
+    if text.len() + line.len() <= CLI_OUTPUT_LIMIT {
+        text.push_str(line);
+    }
+}
+
+/// Runs `command` (a base command for the Node binary) with `args` and the
+/// complete environment `env`, and waits for it. Stdout is collected; stderr
+/// is read line by line, progress lines go to `on_progress` and the rest is
+/// collected. Any output line counts as activity for `idle_timeout`.
+/// `Err` only when the process could not be started or waited for.
+pub fn run_cli(
+    mut command: Command,
+    args: Vec<OsString>,
+    env: &BTreeMap<String, String>,
+    options: CliOptions<'_>,
+) -> Result<CliRun, String> {
+    command
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .stdin(if options.stdin_line.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = options.cwd {
+        command.current_dir(cwd);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    if let (Some(line), Some(mut stdin)) = (options.stdin_line, child.stdin.take()) {
+        // A thread, so a child that never reads stdin cannot block us; the
+        // pipe closes when `stdin` is dropped at the end of the thread.
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            bytes.fill(0);
+        });
+    }
+    let started = Instant::now();
+    let activity = Arc::new(AtomicU64::new(0));
+    let touch = {
+        let activity = activity.clone();
+        move || {
+            let now = started.elapsed().as_millis() as u64;
+            activity.store(now, Ordering::SeqCst);
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stdout_touch = touch.clone();
+    let stdout_reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                stdout_touch();
+                push_limited(&mut text, &String::from_utf8_lossy(&line));
+                line.clear();
+            }
+        }
+        text
+    });
+    let (progress_tx, progress_rx) = mpsc::channel::<CliProgress>();
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = stderr_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                touch();
+                let decoded = String::from_utf8_lossy(&line);
+                match parse_progress_line(&decoded) {
+                    Some(progress) => {
+                        let _ = progress_tx.send(progress);
+                    }
+                    None => push_limited(&mut text, &decoded),
+                }
+                line.clear();
+            }
+        }
+        text
+    });
+    let report = |progress: &CliProgress| {
+        if let Some(on_progress) = options.on_progress {
+            on_progress(progress);
+        }
+    };
+    let end = loop {
+        match progress_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(progress) => report(&progress),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The stderr reader is done: wait without spinning.
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(50)),
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break CliEnd::Exited(status.code()),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.to_string());
+            }
+        }
+        let elapsed = started.elapsed();
+        let quiet = elapsed.saturating_sub(Duration::from_millis(activity.load(Ordering::SeqCst)));
+        let timed_out = if elapsed >= options.max_duration {
+            Some(CliEnd::TooLong)
+        } else if quiet >= options.idle_timeout {
+            Some(CliEnd::Idle)
+        } else {
+            None
+        };
+        if let Some(end) = timed_out {
+            let _ = child.kill();
+            let _ = child.wait();
+            break end;
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    for progress in progress_rx.try_iter() {
+        report(&progress);
+    }
+    Ok(CliRun {
+        end,
+        stdout,
+        stderr,
+    })
+}
+
+fn minutes(duration: Duration) -> String {
+    let minutes = duration.as_secs() / 60;
+    match minutes {
+        0 => format!("{} seconds", duration.as_secs()),
+        1 => "1 minute".into(),
+        m if m % 60 == 0 && m >= 120 => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
+}
+
+/// Why a run that did not exit by itself was stopped, for `what` ("The import").
+fn stopped_message(what: &str, end: CliEnd, options_idle: Duration) -> String {
+    match end {
+        CliEnd::Idle => format!(
+            "{what} reported no progress for {} and was stopped.",
+            minutes(options_idle)
+        ),
+        CliEnd::TooLong => format!(
+            "{what} did not finish within {} and was stopped.",
+            minutes(CLI_MAX_DURATION)
+        ),
+        CliEnd::Exited(_) => format!("{what} stopped unexpectedly."),
+    }
+}
+
+/// Human-readable size for messages built here (the panel formats its own).
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < units.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", units[unit])
+}
+
+/// English text for the local backup error codes (the CLI's own messages
+/// are Italian, like the web UI's). `None` for codes the caller keeps as is.
+pub fn backup_error_message(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "invalid_request" => "The request was not valid.",
+        "backup_invalid" => "This file is not a valid Wardrobe backup, or it is damaged.",
+        "backup_unsupported" => "This backup was made by a newer version of Wardrobe or uses a format this version does not support.",
+        "backup_too_large" => "The backup holds too many files (at most 50,000).",
+        "backup_unportable_path" => "Some files in the wardrobe have names that cannot be copied to every system. Rename them and export again.",
+        "archive_invalid" => "The wardrobe in the data directory is not valid. Fix the problems listed below, then export again.",
+        "settings_invalid" => "Some settings are not valid.",
+        "passphrase_required" => "Enter the passphrase for the keys and tokens.",
+        "passphrase_invalid" => "Wrong passphrase.",
+        "passphrase_weak" => "The passphrase must be 12 to 1024 characters long.",
+        "archive_changed" => "The wardrobe changed during the operation. Try again.",
+        "archive_maintenance" => "The wardrobe is busy (a restore or a sync is running). Try again in a moment.",
+        "insufficient_space" => "There is not enough free disk space.",
+        "target_exists" => "The destination already exists.",
+        "managed_by_desktop" => "This operation is not available in the desktop app.",
+        "recovery_required" => "A previous operation on the wardrobe did not finish. Restart Wardrobe to complete the recovery.",
+        "cancelled" => "The operation was cancelled.",
+        "internal_error" => "Internal error during the local backup.",
+        _ => return None,
+    })
+}
+
+/// English text for the `reason` of an `invalid_request`.
+fn invalid_request_message(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "destination_not_zip" => "The backup file name must end in .zip.",
+        "destination_folder_missing" => "The destination folder does not exist.",
+        "destination_inside_data_dir" => "Choose a location outside the data directory.",
+        "destination_not_a_file" => "The destination is a folder, not a file.",
+        "source_missing" => "The backup file was not found.",
+        "source_invalid" => "This is not a backup file.",
+        "invalid_settings_groups" => "Unknown settings group.",
+        _ => return None,
+    })
+}
+
+/// The last `{"error":{…}}` line of a subcommand's stderr: its code, its
+/// message (English when `translate` knows the code) and the details as
+/// display lines (`errors`, `paths`, `invalid`, disk space). Lenient: a
+/// field of an unexpected shape is skipped, never a reason to lose the error.
+struct CliError {
+    code: String,
+    message: String,
+    errors: Vec<String>,
+}
+
+fn parse_cli_error(stderr: &str, translate: &dyn Fn(&str) -> bool) -> Option<CliError> {
+    let error = stderr.lines().rev().find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => Some(error.clone()),
+            _ => None,
+        }
+    })?;
+    let text = |key: &str| error.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let code = text("code").unwrap_or_default();
+    let mut message = text("message").unwrap_or_default();
+    if translate(&code) {
+        let specific = (code == "invalid_request")
+            .then(|| text("reason"))
+            .flatten()
+            .and_then(|reason| invalid_request_message(&reason));
+        if let Some(english) = specific.or_else(|| backup_error_message(&code)) {
+            message = english.to_string();
+        }
+    }
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(list) = error.get("errors").and_then(|v| v.as_array()) {
+        errors.extend(list.iter().filter_map(|v| v.as_str()).map(str::to_string));
+    }
+    if let Some(list) = error.get("paths").and_then(|v| v.as_array()) {
+        errors.extend(list.iter().filter_map(|entry| {
+            let path = entry.get("path")?.as_str()?;
+            Some(match entry.get("reason").and_then(|r| r.as_str()) {
+                Some(reason) => format!("{path} ({reason})"),
+                None => path.to_string(),
+            })
+        }));
+    }
+    if let Some(list) = error.get("invalid").and_then(|v| v.as_array()) {
+        errors.extend(list.iter().filter_map(|entry| {
+            let key = entry.get("key")?.as_str()?;
+            Some(match entry.get("reason").and_then(|r| r.as_str()) {
+                Some(reason) => format!("{key}: {reason}"),
+                None => key.to_string(),
+            })
+        }));
+    }
+    if let (Some(required), Some(available)) = (
+        error.get("requiredBytes").and_then(|v| v.as_u64()),
+        error.get("availableBytes").and_then(|v| v.as_u64()),
+    ) {
+        errors.push(format!(
+            "Needed {}, {} available.",
+            format_size(required),
+            format_size(available)
+        ));
+    }
+    Some(CliError {
+        code,
+        message,
+        errors,
+    })
+}
+
+/// Free text from stderr when there is no JSON error line: the first line
+/// as the message, up to 19 more as details.
+fn stderr_text(stderr: &str) -> (Option<String>, Vec<String>) {
+    let text: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(20)
+        .collect();
+    (
+        text.first().map(|line| line.to_string()),
+        text.iter().skip(1).map(|l| l.to_string()).collect(),
+    )
+}
+
+/// Codes `import-data` reports through `DataImportError` with English
+/// messages of its own; the other local backup codes are translated.
+const DATA_IMPORT_CODES: [&str; 7] = [
+    "usage",
+    "source_missing",
+    "source_invalid",
+    "archive_invalid",
+    "target_invalid",
+    "target_populated",
+    "target_busy",
+];
 
 /// The result of `import-data`, as the control panel shows it. Serialized as
 /// `{ "status": "imported" | "targetPopulated" | "failed", ... }`.
@@ -421,6 +826,15 @@ pub enum ImportOutcome {
     },
 }
 
+/// True when `path` names a `.zip` file (by extension, any case).
+pub fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
+}
+
+/// `import-data --from <dir|zip> --to <dataDir> [--replace] --progress`, plus
+/// `--settings skip` for a backup zip: the desktop app never writes `.env`;
+/// it applies a backup's settings itself (`backup::apply_settings`).
 pub fn import_data_args(
     layout: &ServerLayout,
     from: &Path,
@@ -438,6 +852,11 @@ pub fn import_data_args(
     if replace {
         args.push("--replace".into());
     }
+    if is_zip_path(from) {
+        args.push("--settings".into());
+        args.push("skip".into());
+    }
+    args.push("--progress".into());
     args
 }
 
@@ -451,31 +870,18 @@ struct ImportSummary {
     backup: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ImportErrorBody {
-    code: String,
-    message: String,
-    errors: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ImportErrorLine {
-    error: ImportErrorBody,
-}
-
-/// Turns the exit code and output of `import-data` into an outcome.
+/// Turns the exit code and output of `import-data` into an outcome. Progress
+/// lines on stderr are ignored; the local backup error codes get English
+/// messages (`backup_error_message`).
 pub fn parse_import_output(
     exit_code: Option<i32>,
     stdout: &str,
     stderr: &str,
     to: &Path,
 ) -> ImportOutcome {
-    let error = stderr
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str::<ImportErrorLine>(line.trim()).ok())
-        .map(|line| line.error);
+    let (_, stderr) = split_progress(stderr);
+    let stderr = stderr.as_str();
+    let error = parse_cli_error(stderr, &|code| !DATA_IMPORT_CODES.contains(&code));
     if exit_code == Some(0) {
         if let Some(summary) = stdout
             .lines()
@@ -544,10 +950,12 @@ pub fn parse_import_output(
 }
 
 /// Runs `import-data` with `command` (a base command for the Node binary) and
-/// waits for it, killing it after `timeout`. The server must be stopped first:
-/// the subcommand renames directories.
+/// waits for it. `timeout` is the idle timeout: the process is killed when it
+/// prints nothing for that long (it runs with `--progress`, which prints a
+/// line at least every 5 s), and in any case after `CLI_MAX_DURATION`. The
+/// server must be stopped first: the subcommand renames directories.
 pub fn run_import_data(
-    mut command: Command,
+    command: Command,
     layout: &ServerLayout,
     from: &Path,
     to: &Path,
@@ -555,79 +963,428 @@ pub fn run_import_data(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> ImportOutcome {
-    command
-        .args(import_data_args(layout, from, to, replace))
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(parent) = to.parent() {
-        command.current_dir(parent);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    run_import_data_with_progress(command, layout, from, to, replace, env, timeout, None)
+}
+
+/// [`run_import_data`] with a callback for the progress lines.
+#[allow(clippy::too_many_arguments)]
+pub fn run_import_data_with_progress(
+    command: Command,
+    layout: &ServerLayout,
+    from: &Path,
+    to: &Path,
+    replace: bool,
+    env: &BTreeMap<String, String>,
+    idle_timeout: Duration,
+    on_progress: Option<&dyn Fn(&CliProgress)>,
+) -> ImportOutcome {
     let failed = |message: String| ImportOutcome::Failed {
         exit_code: None,
         code: "import_failed".into(),
         message,
         errors: Vec::new(),
     };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return failed(format!("Could not start the import: {error}")),
-    };
-    let collect = |pipe: Option<Box<dyn Read + Send>>| {
-        thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let mut bytes = Vec::new();
-                let _ = pipe.read_to_end(&mut bytes);
-                text = String::from_utf8_lossy(&bytes).into_owned();
-            }
-            text
-        })
-    };
-    let stdout = collect(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    let run = run_cli(
+        command,
+        import_data_args(layout, from, to, replace),
+        env,
+        CliOptions {
+            stdin_line: None,
+            cwd: to.parent(),
+            idle_timeout,
+            max_duration: CLI_MAX_DURATION,
+            on_progress,
+        },
     );
-    let stderr = collect(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(100)),
-            Err(error) => {
-                let _ = child.kill();
-                return failed(format!("Could not wait for the import: {error}"));
+    match run {
+        Err(error) => failed(format!("Could not run the import: {error}")),
+        Ok(CliRun {
+            end: CliEnd::Exited(code),
+            stdout,
+            stderr,
+        }) => parse_import_output(code, &stdout, &stderr, to),
+        Ok(run) => failed(stopped_message("The import", run.end, idle_timeout)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `export-data` and `backup-inspect` (local backup, Features 02 and 03)
+// ---------------------------------------------------------------------------
+
+/// `export-data --to <file> --data-dir <dir> --source desktop --force
+/// --progress [--settings] [--secrets --passphrase-stdin]`. `--force`: the
+/// native Save dialog already confirmed overwriting. `--secrets` implies
+/// `--settings`; the passphrase goes to stdin, never into the arguments.
+pub fn export_data_args(
+    layout: &ServerLayout,
+    to: &Path,
+    data_dir: &Path,
+    settings: bool,
+    secrets: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        layout.script().into_os_string(),
+        "export-data".into(),
+        "--to".into(),
+        to.as_os_str().to_owned(),
+        "--data-dir".into(),
+        data_dir.as_os_str().to_owned(),
+        "--source".into(),
+        "desktop".into(),
+        "--force".into(),
+        "--progress".into(),
+    ];
+    if settings || secrets {
+        args.push("--settings".into());
+    }
+    if secrets {
+        args.push("--secrets".into());
+        args.push("--passphrase-stdin".into());
+    }
+    args
+}
+
+/// `backup-inspect --from <zip> [--passphrase-stdin] [--settings-out <file>]`.
+/// `--settings-out` needs `WARDROBE_MANAGED_CONFIG=1` (set by `build_env`).
+pub fn backup_inspect_args(
+    layout: &ServerLayout,
+    from: &Path,
+    passphrase_stdin: bool,
+    settings_out: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        layout.script().into_os_string(),
+        "backup-inspect".into(),
+        "--from".into(),
+        from.as_os_str().to_owned(),
+    ];
+    if passphrase_stdin {
+        args.push("--passphrase-stdin".into());
+    }
+    if let Some(file) = settings_out {
+        args.push("--settings-out".into());
+        args.push(file.as_os_str().to_owned());
+    }
+    args
+}
+
+/// The setting names an export included: never values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportedSettings {
+    pub config: Vec<String>,
+    pub secrets: Vec<String>,
+}
+
+/// The result of `export-data`. Serialized as `{ "status": "exported" |
+/// "failed", ... }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExportOutcome {
+    Exported {
+        to: String,
+        backup_id: String,
+        /// Files and bytes of the wardrobe in the backup.
+        files: u64,
+        bytes: u64,
+        /// Size of the zip file.
+        zip_bytes: u64,
+        settings: Option<ExportedSettings>,
+        warnings: Vec<String>,
+    },
+    /// The error from stderr; `archive_invalid` and `backup_unportable_path`
+    /// carry the list in `errors`.
+    Failed {
+        exit_code: Option<i32>,
+        code: String,
+        message: String,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ExportSummary {
+    ok: bool,
+    to: String,
+    backup_id: String,
+    files: u64,
+    bytes: u64,
+    zip_bytes: u64,
+    settings: Option<ExportedSettings>,
+    warnings: Vec<String>,
+}
+
+/// Turns the exit code and output of `export-data` into an outcome.
+pub fn parse_export_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    to: &Path,
+) -> ExportOutcome {
+    let (_, stderr) = split_progress(stderr);
+    if exit_code == Some(0) {
+        if let Some(summary) = stdout.lines().rev().find_map(|line| {
+            serde_json::from_str::<ExportSummary>(line.trim())
+                .ok()
+                .filter(|summary| summary.ok)
+        }) {
+            return ExportOutcome::Exported {
+                to: if summary.to.is_empty() {
+                    to.display().to_string()
+                } else {
+                    summary.to
+                },
+                backup_id: summary.backup_id,
+                files: summary.files,
+                bytes: summary.bytes,
+                zip_bytes: summary.zip_bytes,
+                settings: summary.settings,
+                warnings: summary.warnings,
+            };
+        }
+        return ExportOutcome::Failed {
+            exit_code,
+            code: "export_failed".into(),
+            message: "The export finished but printed no summary.".into(),
+            errors: Vec::new(),
+        };
+    }
+    match parse_cli_error(&stderr, &|_| true) {
+        Some(error) => ExportOutcome::Failed {
+            exit_code,
+            code: if error.code.is_empty() {
+                "export_failed".into()
+            } else {
+                error.code
+            },
+            message: error.message,
+            errors: error.errors,
+        },
+        None => {
+            let (message, errors) = stderr_text(&stderr);
+            ExportOutcome::Failed {
+                exit_code,
+                code: "export_failed".into(),
+                message: message.unwrap_or_else(|| "The export failed without a message.".into()),
+                errors,
             }
         }
+    }
+}
+
+/// Runs `export-data` (the server keeps running). `passphrase`: `Some`
+/// exports the keys and tokens encrypted with it (`--secrets`), written to
+/// stdin. `env` is `build_env` with the real config and secrets: the CLI reads
+/// the settings from it by their variable names.
+#[allow(clippy::too_many_arguments)]
+pub fn run_export_data(
+    command: Command,
+    layout: &ServerLayout,
+    to: &Path,
+    data_dir: &Path,
+    settings: bool,
+    passphrase: Option<&str>,
+    env: &BTreeMap<String, String>,
+    idle_timeout: Duration,
+    on_progress: Option<&dyn Fn(&CliProgress)>,
+) -> ExportOutcome {
+    let failed = |message: String| ExportOutcome::Failed {
+        exit_code: None,
+        code: "export_failed".into(),
+        message,
+        errors: Vec::new(),
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    match status {
-        Some(status) => parse_import_output(status.code(), &stdout, &stderr, to),
-        None => failed(format!(
-            "The import did not finish within {} minutes and was stopped.",
-            timeout.as_secs() / 60
-        )),
+    let run = run_cli(
+        command,
+        export_data_args(layout, to, data_dir, settings, passphrase.is_some()),
+        env,
+        CliOptions {
+            stdin_line: passphrase,
+            cwd: to.parent(),
+            idle_timeout,
+            max_duration: CLI_MAX_DURATION,
+            on_progress,
+        },
+    );
+    match run {
+        Err(error) => failed(format!("Could not run the export: {error}")),
+        Ok(CliRun {
+            end: CliEnd::Exited(code),
+            stdout,
+            stderr,
+        }) => parse_export_output(code, &stdout, &stderr, to),
+        Ok(run) => failed(stopped_message("The export", run.end, idle_timeout)),
+    }
+}
+
+/// `backup` of a `backup-inspect` summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InspectedBackup {
+    pub backup_id: String,
+    pub created_at: String,
+    pub app_version: String,
+    /// `web`, `desktop` or `cli`.
+    pub source: String,
+}
+
+/// `archive` of a `backup-inspect` summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InspectedArchive {
+    pub files: u64,
+    pub bytes: u64,
+    pub archive_generation: u64,
+    /// `test`, `prod`, or `None` without `ai-mode.json`.
+    pub ai_mode: Option<String>,
+}
+
+/// A configuration value the CLI refused, by key and reason code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InvalidSetting {
+    pub key: String,
+    pub reason: String,
+}
+
+/// `settings` of a `backup-inspect` summary: non-secret values and secret
+/// names only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InspectedSettings {
+    pub config: BTreeMap<String, String>,
+    pub secret_names: Vec<String>,
+    /// `not_needed`, `required` or `valid`.
+    pub passphrase: String,
+    pub invalid: Vec<InvalidSetting>,
+}
+
+/// The result of `backup-inspect`. Serialized as `{ "status": "inspected" |
+/// "failed", ... }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InspectOutcome {
+    Inspected {
+        backup: InspectedBackup,
+        archive: InspectedArchive,
+        settings: Option<InspectedSettings>,
+    },
+    Failed {
+        exit_code: Option<i32>,
+        code: String,
+        message: String,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct InspectSummary {
+    ok: bool,
+    backup: InspectedBackup,
+    archive: InspectedArchive,
+    #[serde(default)]
+    settings: Option<InspectedSettings>,
+}
+
+/// Turns the exit code and output of `backup-inspect` into an outcome.
+pub fn parse_inspect_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> InspectOutcome {
+    if exit_code == Some(0) {
+        if let Some(summary) = stdout.lines().rev().find_map(|line| {
+            serde_json::from_str::<InspectSummary>(line.trim())
+                .ok()
+                .filter(|summary| summary.ok)
+        }) {
+            return InspectOutcome::Inspected {
+                backup: summary.backup,
+                archive: summary.archive,
+                settings: summary.settings,
+            };
+        }
+        return InspectOutcome::Failed {
+            exit_code,
+            code: "inspect_failed".into(),
+            message: "Reading the backup finished but printed no summary.".into(),
+            errors: Vec::new(),
+        };
+    }
+    let (_, stderr) = split_progress(stderr);
+    match parse_cli_error(&stderr, &|_| true) {
+        Some(error) => InspectOutcome::Failed {
+            exit_code,
+            code: if error.code.is_empty() {
+                "inspect_failed".into()
+            } else {
+                error.code
+            },
+            message: error.message,
+            errors: error.errors,
+        },
+        None => {
+            let (message, errors) = stderr_text(&stderr);
+            InspectOutcome::Failed {
+                exit_code,
+                code: "inspect_failed".into(),
+                message: message
+                    .unwrap_or_else(|| "Reading the backup failed without a message.".into()),
+                errors,
+            }
+        }
+    }
+}
+
+/// Runs `backup-inspect`. With `settings_out` the passphrase line is always
+/// written (empty when `passphrase` is `None`), and the CLI writes the
+/// settings, secrets included, to that new file; the caller reads and deletes
+/// it (`backup::take_settings_file`).
+pub fn run_backup_inspect(
+    command: Command,
+    layout: &ServerLayout,
+    from: &Path,
+    passphrase: Option<&str>,
+    settings_out: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    idle_timeout: Duration,
+) -> InspectOutcome {
+    let stdin_line = match (passphrase, settings_out) {
+        (Some(passphrase), _) => Some(passphrase),
+        (None, Some(_)) => Some(""),
+        (None, None) => None,
+    };
+    let run = run_cli(
+        command,
+        backup_inspect_args(layout, from, stdin_line.is_some(), settings_out),
+        env,
+        CliOptions {
+            stdin_line,
+            cwd: from.parent(),
+            idle_timeout,
+            max_duration: CLI_MAX_DURATION,
+            on_progress: None,
+        },
+    );
+    let failed = |message: String| InspectOutcome::Failed {
+        exit_code: None,
+        code: "inspect_failed".into(),
+        message,
+        errors: Vec::new(),
+    };
+    match run {
+        Err(error) => failed(format!("Could not read the backup: {error}")),
+        Ok(CliRun {
+            end: CliEnd::Exited(code),
+            stdout,
+            stderr,
+        }) => parse_inspect_output(code, &stdout, &stderr),
+        Ok(run) => failed(stopped_message("Reading the backup", run.end, idle_timeout)),
     }
 }
 
@@ -2642,5 +3399,337 @@ mod tests {
         );
         let crashed = parse_import_output(Some(0), "not json", "", to);
         assert!(matches!(crashed, ImportOutcome::Failed { .. }));
+    }
+
+    fn strings(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn backup_subcommand_args() {
+        let layout = ServerLayout::Bundled {
+            resource_dir: PathBuf::from("/app/res"),
+        };
+        let script = layout.script().display().to_string();
+        let to = Path::new("/u/backups/wardrobe-backup-20261202-101500.zip");
+        let data = Path::new("/u/data");
+        assert_eq!(
+            strings(&export_data_args(&layout, to, data, false, false)),
+            vec![
+                script.as_str(),
+                "export-data",
+                "--to",
+                "/u/backups/wardrobe-backup-20261202-101500.zip",
+                "--data-dir",
+                "/u/data",
+                "--source",
+                "desktop",
+                "--force",
+                "--progress",
+            ]
+        );
+        let with_settings = strings(&export_data_args(&layout, to, data, true, false));
+        assert_eq!(with_settings.last().unwrap(), "--settings");
+        assert!(!with_settings.iter().any(|a| a.contains("passphrase")));
+        // Secrets imply settings; the passphrase itself goes to stdin.
+        let with_secrets = strings(&export_data_args(&layout, to, data, false, true));
+        assert_eq!(
+            &with_secrets[with_secrets.len() - 3..],
+            ["--settings", "--secrets", "--passphrase-stdin"]
+        );
+
+        let from = Path::new("/u/Downloads/wardrobe-backup.ZIP");
+        assert_eq!(
+            strings(&backup_inspect_args(&layout, from, false, None)),
+            vec![
+                script.as_str(),
+                "backup-inspect",
+                "--from",
+                "/u/Downloads/wardrobe-backup.ZIP"
+            ]
+        );
+        let out = Path::new("/cfg/backup-settings/settings-x.json");
+        assert_eq!(
+            &strings(&backup_inspect_args(&layout, from, true, Some(out)))[4..],
+            [
+                "--passphrase-stdin",
+                "--settings-out",
+                "/cfg/backup-settings/settings-x.json"
+            ]
+        );
+
+        // A folder: no new flag but --progress; a zip: --settings skip too.
+        let folder = strings(&import_data_args(
+            &layout,
+            Path::new("/u/old-data"),
+            data,
+            false,
+        ));
+        assert_eq!(
+            folder,
+            vec![
+                script.as_str(),
+                "import-data",
+                "--from",
+                "/u/old-data",
+                "--to",
+                "/u/data",
+                "--progress"
+            ]
+        );
+        let zip = strings(&import_data_args(&layout, from, data, true));
+        assert_eq!(&zip[6..], ["--replace", "--settings", "skip", "--progress"]);
+        assert!(is_zip_path(from) && !is_zip_path(Path::new("/u/data.zip.d/x")));
+    }
+
+    #[test]
+    fn progress_lines_are_split_from_errors() {
+        let stderr = concat!(
+            "{\"progress\":{\"phase\":\"extracting\",\"files\":10,\"doneFiles\":3,\"bytes\":1000,\"doneBytes\":300}}\n",
+            "{\"progress\":{\"phase\":\"placing\",\"files\":10,\"doneFiles\":10,\"bytes\":1000,\"doneBytes\":1000}}\n",
+            "{\"error\":{\"code\":\"target_busy\",\"message\":\"in use\"}}\n",
+        );
+        let (progress, rest) = split_progress(stderr);
+        assert_eq!(progress.len(), 2);
+        assert_eq!(
+            progress[0],
+            CliProgress {
+                phase: "extracting".into(),
+                files: 10,
+                done_files: 3,
+                bytes: 1000,
+                done_bytes: 300
+            }
+        );
+        assert_eq!(
+            rest,
+            "{\"error\":{\"code\":\"target_busy\",\"message\":\"in use\"}}\n"
+        );
+        assert_eq!(parse_progress_line("not json"), None);
+        assert_eq!(parse_progress_line("{\"error\":{}}"), None);
+        // A run of progress lines alone is never read as an error.
+        let only_progress = parse_import_output(
+            Some(1),
+            "",
+            &stderr[..stderr.rfind("{\"error").unwrap()],
+            Path::new("/u/data"),
+        );
+        assert!(
+            matches!(only_progress, ImportOutcome::Failed { ref code, ref message, .. } if code == "import_failed" && message.contains("without a message")),
+            "{only_progress:?}"
+        );
+        let json = serde_json::to_value(&progress[1]).unwrap();
+        assert_eq!(json["doneBytes"], 1000);
+    }
+
+    #[test]
+    fn import_errors_of_a_backup_are_in_english() {
+        let to = Path::new("/u/data");
+        let invalid = parse_import_output(
+            Some(2),
+            "",
+            "{\"progress\":{\"phase\":\"extracting\"}}\n{\"error\":{\"code\":\"backup_invalid\",\"message\":\"Il file non è un backup Wardrobe valido o è danneggiato.\",\"retryable\":false,\"errors\":[\"data/a.png: hash mismatch\"]}}\n",
+            to,
+        );
+        assert_eq!(
+            invalid,
+            ImportOutcome::Failed {
+                exit_code: Some(2),
+                code: "backup_invalid".into(),
+                message: "This file is not a valid Wardrobe backup, or it is damaged.".into(),
+                errors: vec!["data/a.png: hash mismatch".into()],
+            }
+        );
+        let space = parse_import_output(
+            Some(1),
+            "",
+            "{\"error\":{\"code\":\"insufficient_space\",\"message\":\"Spazio\",\"requiredBytes\":2147483648,\"availableBytes\":1048576}}\n",
+            to,
+        );
+        assert!(
+            matches!(&space, ImportOutcome::Failed { message, errors, .. } if message == "There is not enough free disk space." && errors == &vec!["Needed 2.0 GB, 1.0 MB available.".to_string()]),
+            "{space:?}"
+        );
+        // A summary with the new fields still parses.
+        let ok = parse_import_output(
+            Some(0),
+            "{\"files\":2,\"bytes\":10,\"warnings\":[],\"to\":\"/u/data\",\"backup\":null,\"archiveGeneration\":10,\"source\":{\"kind\":\"backup\",\"backupId\":\"x\"},\"settings\":null}\n",
+            "{\"progress\":{\"phase\":\"placing\"}}\n",
+            to,
+        );
+        assert!(
+            matches!(ok, ImportOutcome::Imported { files: 2, .. }),
+            "{ok:?}"
+        );
+    }
+
+    #[test]
+    fn export_outcomes_from_cli_output() {
+        let to = Path::new("/u/backups/b.zip");
+        let ok = parse_export_output(
+            Some(0),
+            "{\"ok\":true,\"to\":\"/u/backups/b.zip\",\"backupId\":\"0b1c\",\"files\":3,\"bytes\":1200,\"zipBytes\":2000,\"settings\":{\"config\":[\"AI_PROVIDER\"],\"secrets\":[\"OPENAI_API_KEY\"]},\"warnings\":[\"w\"]}\n",
+            "{\"progress\":{\"phase\":\"writing\",\"files\":5,\"doneFiles\":5,\"bytes\":2000,\"doneBytes\":2000}}\n",
+            to,
+        );
+        assert_eq!(
+            ok,
+            ExportOutcome::Exported {
+                to: "/u/backups/b.zip".into(),
+                backup_id: "0b1c".into(),
+                files: 3,
+                bytes: 1200,
+                zip_bytes: 2000,
+                settings: Some(ExportedSettings {
+                    config: vec!["AI_PROVIDER".into()],
+                    secrets: vec!["OPENAI_API_KEY".into()],
+                }),
+                warnings: vec!["w".into()],
+            }
+        );
+        let json = serde_json::to_value(&ok).unwrap();
+        assert_eq!(json["status"], "exported");
+        assert_eq!(json["zipBytes"], 2000);
+        assert_eq!(json["settings"]["secrets"][0], "OPENAI_API_KEY");
+
+        let invalid = parse_export_output(
+            Some(2),
+            "",
+            "{\"error\":{\"errors\":[\"Missing image imported/a.png\"],\"code\":\"archive_invalid\",\"message\":\"L'archivio locale non è valido\",\"retryable\":false}}\n",
+            to,
+        );
+        assert_eq!(
+            invalid,
+            ExportOutcome::Failed {
+                exit_code: Some(2),
+                code: "archive_invalid".into(),
+                message: "The wardrobe in the data directory is not valid. Fix the problems listed below, then export again.".into(),
+                errors: vec!["Missing image imported/a.png".into()],
+            }
+        );
+        let unportable = parse_export_output(
+            Some(2),
+            "",
+            "{\"error\":{\"paths\":[{\"path\":\"imported/CON.png\",\"reason\":\"reserved_name\"},{\"path\":5}],\"code\":\"backup_unportable_path\",\"message\":\"x\"}}\n",
+            to,
+        );
+        assert!(
+            matches!(&unportable, ExportOutcome::Failed { errors, .. } if errors == &vec!["imported/CON.png (reserved_name)".to_string()]),
+            "{unportable:?}"
+        );
+        let inside = parse_export_output(
+            Some(2),
+            "",
+            "{\"error\":{\"reason\":\"destination_inside_data_dir\",\"code\":\"invalid_request\",\"message\":\"Richiesta non valida.\"}}\n",
+            to,
+        );
+        assert!(
+            matches!(&inside, ExportOutcome::Failed { message, .. } if message == "Choose a location outside the data directory."),
+            "{inside:?}"
+        );
+        let exists = parse_export_output(
+            Some(3),
+            "",
+            "{\"error\":{\"code\":\"target_exists\",\"message\":\"La destinazione esiste già.\"}}\n",
+            to,
+        );
+        assert!(
+            matches!(&exists, ExportOutcome::Failed { exit_code: Some(3), code, message, .. } if code == "target_exists" && message == "The destination already exists."),
+            "{exists:?}"
+        );
+        let malformed = parse_export_output(Some(0), "not json\n{\"ok\":false}\n", "", to);
+        assert!(
+            matches!(&malformed, ExportOutcome::Failed { code, .. } if code == "export_failed"),
+            "{malformed:?}"
+        );
+        let crashed = parse_export_output(Some(1), "", "node:internal boom\n    at x\n", to);
+        assert!(
+            matches!(&crashed, ExportOutcome::Failed { message, errors, .. } if message == "node:internal boom" && errors.len() == 1),
+            "{crashed:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_outcomes_from_cli_output() {
+        let ok = parse_inspect_output(
+            Some(0),
+            concat!(
+                "{\"ok\":true,\"backup\":{\"backupId\":\"b1\",\"createdAt\":\"2026-12-02T10:15:00.000Z\",\"appVersion\":\"0.2.0\",\"source\":\"web\"},",
+                "\"archive\":{\"files\":12,\"bytes\":4096,\"archiveGeneration\":7,\"aiMode\":\"test\"},",
+                "\"settings\":{\"config\":{\"AI_PROVIDER\":\"gemini\"},\"secretNames\":[\"GEMINI_API_KEY_TEST\"],\"passphrase\":\"required\",\"invalid\":[{\"key\":\"OPENAI_VISION_MODEL\",\"reason\":\"invalid_value\"}]}}\n"
+            ),
+            "",
+        );
+        let InspectOutcome::Inspected {
+            backup,
+            archive,
+            settings,
+        } = &ok
+        else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(backup.app_version, "0.2.0");
+        assert_eq!(archive.ai_mode.as_deref(), Some("test"));
+        assert_eq!(archive.archive_generation, 7);
+        let settings = settings.as_ref().unwrap();
+        assert_eq!(settings.config["AI_PROVIDER"], "gemini");
+        assert_eq!(settings.passphrase, "required");
+        assert_eq!(settings.invalid[0].key, "OPENAI_VISION_MODEL");
+        let json = serde_json::to_value(&ok).unwrap();
+        assert_eq!(json["status"], "inspected");
+        assert_eq!(json["settings"]["secretNames"][0], "GEMINI_API_KEY_TEST");
+        assert_eq!(json["archive"]["aiMode"], "test");
+
+        let none = parse_inspect_output(
+            Some(0),
+            "{\"ok\":true,\"backup\":{\"backupId\":\"b1\",\"createdAt\":\"x\",\"appVersion\":\"0.2.0\",\"source\":\"cli\"},\"archive\":{\"files\":1,\"bytes\":3,\"archiveGeneration\":0,\"aiMode\":null},\"settings\":null}\n",
+            "",
+        );
+        assert!(matches!(
+            none,
+            InspectOutcome::Inspected { settings: None, .. }
+        ));
+
+        let wrong = parse_inspect_output(
+            Some(2),
+            "",
+            "{\"error\":{\"code\":\"passphrase_invalid\",\"message\":\"Passphrase errata.\",\"retryable\":false}}\n",
+        );
+        assert_eq!(
+            wrong,
+            InspectOutcome::Failed {
+                exit_code: Some(2),
+                code: "passphrase_invalid".into(),
+                message: "Wrong passphrase.".into(),
+                errors: vec![],
+            }
+        );
+        let future = parse_inspect_output(
+            Some(2),
+            "",
+            "{\"error\":{\"code\":\"backup_unsupported\",\"message\":\"x\"}}\n",
+        );
+        assert!(
+            matches!(future, InspectOutcome::Failed { ref message, .. } if message.contains("newer version"))
+        );
+        let malformed = parse_inspect_output(Some(0), "{\"ok\":true}\n", "");
+        assert!(
+            matches!(malformed, InspectOutcome::Failed { ref code, .. } if code == "inspect_failed")
+        );
+    }
+
+    #[test]
+    fn sizes_and_durations_for_messages() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(minutes(IMPORT_IDLE_TIMEOUT), "5 minutes");
+        assert_eq!(minutes(CLI_MAX_DURATION), "6 hours");
+        assert!(
+            stopped_message("The import", CliEnd::Idle, IMPORT_IDLE_TIMEOUT)
+                .contains("no progress for 5 minutes")
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! the web app in the `wardrobe` window, the control panel in the `control`
 //! window, and lives in the tray or menu bar.
 
+pub mod backup;
 pub mod commands;
 pub mod config;
 pub mod secrets;
@@ -26,8 +27,8 @@ use config::{AppDirs, DesktopConfig, OpenTarget};
 use secrets::{KeyringSecretStore, MemorySecretStore, SecretStore};
 use serde_json::Value;
 use sidecar::{
-    ImportOutcome, LaunchInputs, LaunchSpec, LogBuffer, ServerLayout, ServerState, SidecarManager,
-    Timing,
+    ExportOutcome, ImportOutcome, InspectOutcome, LaunchInputs, LaunchSpec, LogBuffer,
+    ServerLayout, ServerState, SidecarManager, Timing,
 };
 use tailscale::{CliRunner, ProcessCli, RemoteStatus};
 use updates::{InstallHost, Persisted, PluginBackend, UpdateCore, UpdateManager, UpdateStatus};
@@ -110,6 +111,8 @@ pub struct AppState {
     lifecycle: Mutex<()>,
     /// Serializes Tailscale enable, disable and the launch-time re-check.
     remote: Mutex<()>,
+    /// One backup export or import at a time (`backup_guard`).
+    backup: Mutex<()>,
     /// Open the Wardrobe window the first time the server is ready (cleared once used).
     auto_open_wardrobe: AtomicBool,
 }
@@ -228,20 +231,283 @@ pub fn with_server_stopped<T>(app: &AppHandle, f: impl FnOnce(&AppState) -> T) -
     result
 }
 
-/// Imports an existing data folder into the configured data directory with
-/// the Feature 02 `import-data` subcommand, run by the sidecar's Node binary
-/// (not through the running server, which is stopped meanwhile and started
-/// again afterwards). Blocking.
-pub fn import_data(app: &AppHandle, from: &Path, replace: bool) -> Result<ImportOutcome, String> {
+/// The event that carries `--progress` lines of an export or import to the
+/// control panel: `{ operation: "export" | "import", phase, files,
+/// doneFiles, bytes, doneBytes }`.
+pub const BACKUP_PROGRESS_EVENT: &str = "backup-progress";
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupProgress<'a> {
+    operation: &'a str,
+    #[serde(flatten)]
+    progress: &'a sidecar::CliProgress,
+}
+
+fn emit_progress(app: &AppHandle, operation: &str, progress: &sidecar::CliProgress) {
+    let _ = app.emit(
+        BACKUP_PROGRESS_EVENT,
+        BackupProgress {
+            operation,
+            progress,
+        },
+    );
+}
+
+/// Holds `AppState::backup` for one export or import; `Err` when another
+/// one runs.
+fn backup_guard(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    match state.backup.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("Another backup export or import is running. Wait for it to finish.".into())
+        }
+    }
+}
+
+/// The environment of a one-shot subcommand that needs no settings: the
+/// inherited environment minus configuration, plus `WARDROBE_MANAGED_CONFIG=1`.
+fn plain_cli_env() -> std::collections::BTreeMap<String, String> {
+    sidecar::build_env(std::env::vars().collect(), &DesktopConfig::default(), &[])
+}
+
+/// Exports the wardrobe (and, as chosen, the settings and the encrypted
+/// keys) to `to` with `export-data`, while the server keeps running. The
+/// environment is the server's own (`build_env` with the real config and,
+/// only when the keys are exported, the keychain values): the CLI collects
+/// the portable settings from it. Blocking.
+pub fn export_data(
+    app: &AppHandle,
+    to: &Path,
+    options: &backup::ExportOptions,
+) -> Result<ExportOutcome, String> {
+    if !to.is_absolute() {
+        return Err("Choose where to save the backup file".into());
+    }
+    if !sidecar::is_zip_path(to) {
+        return Err("The backup file name must end in .zip".into());
+    }
+    let passphrase = if options.secrets {
+        Some(
+            options
+                .passphrase
+                .as_deref()
+                .ok_or("Enter a passphrase to export the keys and tokens")?,
+        )
+    } else {
+        None
+    };
+    let state = app.state::<AppState>();
+    let _backup = backup_guard(&state)?;
+    let config = state.config();
+    let data_dir = config.effective_data_dir(&state.dirs);
+    let logs = state.sidecar.logs();
+    let included = match (options.settings || options.secrets, options.secrets) {
+        (_, true) => " with settings and encrypted keys",
+        (true, false) => " with settings",
+        _ => "",
+    };
+    logs.app(&format!("export-data to {}{included}", to.display()));
+    let secrets = if options.secrets {
+        secrets::present(state.secrets.as_ref())
+    } else {
+        Vec::new()
+    };
+    let env = sidecar::build_env(std::env::vars().collect(), &config, &secrets);
+    drop(secrets);
+    let handle = app.clone();
+    let on_progress =
+        move |progress: &sidecar::CliProgress| emit_progress(&handle, "export", progress);
+    let outcome = sidecar::run_export_data(
+        state.sidecar.command(),
+        &state.layout,
+        to,
+        &data_dir,
+        options.settings,
+        passphrase,
+        &env,
+        sidecar::IMPORT_IDLE_TIMEOUT,
+        Some(&on_progress),
+    );
+    drop(env);
+    logs.app(&match &outcome {
+        ExportOutcome::Exported {
+            files,
+            zip_bytes,
+            settings,
+            ..
+        } => format!(
+            "export-data done: {files} files, {zip_bytes} bytes{}",
+            settings
+                .as_ref()
+                .map(|s| format!(", {} settings and {} keys", s.config.len(), s.secrets.len()))
+                .unwrap_or_default()
+        ),
+        ExportOutcome::Failed { code, message, .. } => {
+            format!("export-data failed ({code}): {message}")
+        }
+    });
+    Ok(outcome)
+}
+
+/// Reads a backup file's summary with `backup-inspect` (no passphrase, so
+/// only the names of its keys), plus its settings groups checked against
+/// the current config. The server keeps running. Blocking.
+pub fn inspect_backup(app: &AppHandle, from: &Path) -> Result<backup::InspectView, String> {
+    if !from.is_absolute() || !from.is_file() || !sidecar::is_zip_path(from) {
+        return Err(format!("{} is not a backup file (.zip)", from.display()));
+    }
+    let state = app.state::<AppState>();
+    let outcome = sidecar::run_backup_inspect(
+        state.sidecar.command(),
+        &state.layout,
+        from,
+        None,
+        None,
+        &plain_cli_env(),
+        sidecar::IMPORT_IDLE_TIMEOUT,
+    );
+    let groups = match &outcome {
+        InspectOutcome::Inspected { settings, .. } => {
+            backup::preview_groups(&state.config(), settings.as_ref())
+        }
+        InspectOutcome::Failed { .. } => Vec::new(),
+    };
+    Ok(backup::InspectView { outcome, groups })
+}
+
+/// The settings of a backup, secrets included, through `backup-inspect
+/// --passphrase-stdin --settings-out <file>`: the file is created in a
+/// private folder of the app's config directory, read and deleted at once.
+/// `Err` carries the inspect failure (for example `passphrase_invalid`).
+fn read_backup_settings(
+    state: &AppState,
+    from: &Path,
+    passphrase: Option<&str>,
+) -> Result<backup::PortableSettings, ImportOutcome> {
+    let failed = |message: String| ImportOutcome::Failed {
+        exit_code: None,
+        code: "settings_unreadable".into(),
+        message,
+        errors: Vec::new(),
+    };
+    let out = backup::settings_out_path(&state.dirs.config).map_err(failed)?;
+    // Removed even if the CLI fails after creating it.
+    let guard = backup::RemoveOnDrop(out.clone());
+    let outcome = sidecar::run_backup_inspect(
+        state.sidecar.command(),
+        &state.layout,
+        from,
+        passphrase,
+        Some(&out),
+        &plain_cli_env(),
+        sidecar::IMPORT_IDLE_TIMEOUT,
+    );
+    let invalid = match outcome {
+        InspectOutcome::Inspected { settings, .. } => {
+            settings.map(|s| s.invalid).unwrap_or_default()
+        }
+        InspectOutcome::Failed {
+            exit_code,
+            code,
+            message,
+            errors,
+        } => {
+            return Err(ImportOutcome::Failed {
+                exit_code,
+                code,
+                message,
+                errors,
+            })
+        }
+    };
+    let settings = backup::take_settings_file(&out, invalid).map_err(failed);
+    drop(guard);
+    settings
+}
+
+/// Imports a data folder or a backup file into the configured data directory
+/// with `import-data`, run by the sidecar's Node binary while the server is
+/// stopped, then starts it again. For a backup file with chosen settings
+/// groups, the settings are read and checked first (a wrong passphrase or a
+/// group that does not fit changes nothing), and applied to `config.json`
+/// and the keychain after a successful import, before the server starts
+/// again. Blocking.
+pub fn import_data(
+    app: &AppHandle,
+    from: &Path,
+    replace: bool,
+    choice: Option<&backup::ImportSettingsChoice>,
+) -> Result<backup::ImportResponse, String> {
     if !from.is_absolute() {
-        return Err("Choose an absolute folder to import".into());
+        return Err("Choose an absolute folder or backup file to import".into());
     }
-    if !from.is_dir() {
-        return Err(format!("{} is not a folder", from.display()));
+    let groups: Vec<String> = choice.map(|c| c.groups.clone()).unwrap_or_default();
+    let zip = from.is_file() && sidecar::is_zip_path(from);
+    if !zip && !from.is_dir() {
+        return Err(format!(
+            "{} is neither a folder nor a backup file (.zip)",
+            from.display()
+        ));
     }
+    if !zip && !groups.is_empty() {
+        return Err("Settings can only be imported from a backup file".into());
+    }
+    let state = app.state::<AppState>();
+    let _backup = backup_guard(&state)?;
+    let logs = state.sidecar.logs();
+    // Read and check the settings before the server stops.
+    let settings = if groups.is_empty() {
+        None
+    } else {
+        let passphrase = choice.and_then(|c| c.passphrase.as_deref());
+        let settings = match read_backup_settings(&state, from, passphrase) {
+            Ok(settings) => settings,
+            Err(outcome) => {
+                logs.app("import-data not started: the backup's settings could not be read");
+                return Ok(backup::ImportResponse::new(outcome));
+            }
+        };
+        let plan = backup::plan_settings(&state.config(), &settings, &groups);
+        if !plan.skipped.is_empty() {
+            let rejected: Vec<backup::GroupReason> = plan
+                .skipped
+                .iter()
+                .map(|(group, reason)| backup::GroupReason {
+                    group: group.clone(),
+                    reason: reason.clone(),
+                })
+                .collect();
+            logs.app(&format!(
+                "import-data not started: settings groups refused: {}",
+                rejected
+                    .iter()
+                    .map(|r| r.group.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return Ok(backup::ImportResponse {
+                outcome: ImportOutcome::Failed {
+                    exit_code: None,
+                    code: "settings_rejected".into(),
+                    message: "Some settings in this backup cannot be applied on this computer. Untick them or fix them, then import again.".into(),
+                    errors: rejected
+                        .iter()
+                        .map(|r| format!("{}: {}", backup::group_label(&r.group), r.reason))
+                        .collect(),
+                },
+                settings: None,
+                rejected,
+            });
+        }
+        Some(settings)
+    };
+    let handle = app.clone();
+    let on_progress =
+        move |progress: &sidecar::CliProgress| emit_progress(&handle, "import", progress);
     Ok(with_server_stopped(app, |state| {
         let to = state.config().effective_data_dir(&state.dirs);
-        let logs = state.sidecar.logs();
         // The server's own first-start skeleton is not a wardrobe to protect:
         // import over it (it still goes to a `before-import` backup).
         let replace = replace || storage::is_empty_wardrobe(&to);
@@ -254,15 +520,15 @@ pub fn import_data(app: &AppHandle, from: &Path, replace: bool) -> Result<Import
         if let Some(parent) = to.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let env = sidecar::build_env(std::env::vars().collect(), &DesktopConfig::default(), &[]);
-        let outcome = sidecar::run_import_data(
+        let outcome = sidecar::run_import_data_with_progress(
             state.sidecar.command(),
             &state.layout,
             from,
             &to,
             replace,
-            &env,
-            sidecar::IMPORT_TIMEOUT,
+            &plain_cli_env(),
+            sidecar::IMPORT_IDLE_TIMEOUT,
+            Some(&on_progress),
         );
         logs.app(&match &outcome {
             ImportOutcome::Imported {
@@ -284,8 +550,80 @@ pub fn import_data(app: &AppHandle, from: &Path, replace: bool) -> Result<Import
                 format!("import-data failed ({code}): {message}")
             }
         });
-        outcome
+        let mut response = backup::ImportResponse::new(outcome);
+        if let (ImportOutcome::Imported { .. }, Some(settings)) = (&response.outcome, &settings) {
+            // Applied here, with the server stopped: `with_server_stopped`
+            // starts it again with the new config and keys.
+            response.settings = Some(apply_imported_settings(app, state, settings, &groups));
+        }
+        response
     }))
+}
+
+/// Applies the chosen groups of an imported backup's settings to
+/// `config.json` and the keychain, one group at a time (see
+/// `backup::apply_settings`), and logs the group names only.
+fn apply_imported_settings(
+    app: &AppHandle,
+    state: &AppState,
+    settings: &backup::PortableSettings,
+    groups: &[String],
+) -> backup::SettingsReport {
+    let logs = state.sidecar.logs();
+    let current = state.config();
+    let plan = backup::plan_settings(&current, settings, groups);
+    let (next, mut report) = backup::apply_settings(&current, state.secrets.as_ref(), &plan);
+    if next != current {
+        let saved = next.validate().and_then(|()| save_config(app, &next));
+        match saved {
+            Ok(()) => state.replace_config(next),
+            Err(error) => {
+                // The keys of these groups are already in the keychain; their
+                // config half could not be kept.
+                let failed: Vec<String> = report
+                    .applied
+                    .iter()
+                    .filter(|group| next_differs(&current, &next, group))
+                    .cloned()
+                    .collect();
+                report.applied.retain(|group| !failed.contains(group));
+                report
+                    .failed
+                    .extend(failed.into_iter().map(|group| backup::GroupReason {
+                        group,
+                        reason: format!("config.json could not be saved: {error}"),
+                    }));
+            }
+        }
+    }
+    let names = |list: &[String]| {
+        if list.is_empty() {
+            "none".to_string()
+        } else {
+            list.join(", ")
+        }
+    };
+    let failed: Vec<String> = report.failed.iter().map(|f| f.group.clone()).collect();
+    let skipped: Vec<String> = report.skipped.iter().map(|f| f.group.clone()).collect();
+    logs.app(&format!(
+        "backup settings applied: {}; failed: {}; skipped: {}",
+        names(&report.applied),
+        names(&failed),
+        names(&skipped)
+    ));
+    report
+}
+
+/// True when `next` changes the config fields of `group` compared with `current`.
+fn next_differs(current: &DesktopConfig, next: &DesktopConfig, group: &str) -> bool {
+    match group {
+        backup::GROUP_AI => {
+            current.provider != next.provider || current.overrides != next.overrides
+        }
+        backup::GROUP_DRIVE => current.google_drive != next.google_drive,
+        backup::GROUP_R2 => current.cloudflare_r2 != next.cloudflare_r2,
+        _ => false,
+    }
 }
 
 /// Deletes `<cache>/transformers` with the server stopped (the loaded model
@@ -841,6 +1179,7 @@ pub fn run() {
                 config: Mutex::new(config),
                 lifecycle: Mutex::new(()),
                 remote: Mutex::new(()),
+                backup: Mutex::new(()),
                 auto_open_wardrobe: AtomicBool::new(!hidden),
             });
             let tray = windows::build_tray(&handle)?;
@@ -919,6 +1258,10 @@ pub fn run() {
             commands::app_info,
             commands::server_health,
             commands::data_import,
+            commands::data_export,
+            commands::backup_inspect,
+            commands::pick_backup_file,
+            commands::pick_backup_destination,
             commands::cache_status,
             commands::cache_clear_models,
             commands::pick_directory,

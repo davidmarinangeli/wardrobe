@@ -482,3 +482,71 @@ export function r2BackupSummary(status, now = Date.now()) {
   if (backup.lastCompletedAt) return { tone: "ok", text: `Up to date · last backup ${shortTime(backup.lastCompletedAt, now)}` };
   return { tone: "ok", text: "On: the first backup starts shortly." };
 }
+
+// ---------------------------------------------------------------------------
+// Local backup files (docs/local-backup-feature-04.md)
+// ---------------------------------------------------------------------------
+
+/** The settings groups of a backup, in display order (src-tauri/src/backup.rs). */
+export const BACKUP_GROUPS = [
+  { id: "ai", label: "AI" },
+  { id: "google-drive", label: "Google Drive" },
+  { id: "cloudflare-r2", label: "Cloudflare R2" },
+];
+
+export function backupGroupLabel(id) {
+  return BACKUP_GROUPS.find((group) => group.id === id)?.label ?? id;
+}
+
+/** `wardrobe-backup-YYYYMMDD-HHmmss.zip` in local time, like the CLI's `backupFileName`. */
+export function backupFileName(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, "0");
+  const day = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
+  const time = `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  return `wardrobe-backup-${day}-${time}.zip`;
+}
+
+export const MIN_BACKUP_PASSPHRASE = 12;
+export const MAX_BACKUP_PASSPHRASE = 1024;
+
+/**
+ * The passphrase for the keys and tokens of a backup: 12 to 1024 characters
+ * (code points after NFC, as the CLI counts them). With `confirm` (export),
+ * both fields must match. Returns an error message or "".
+ */
+export function validateBackupPassphrase(passphrase, confirm) {
+  const value = String(passphrase ?? "");
+  if (!value.trim()) return "Enter a passphrase.";
+  const length = [...value.normalize("NFC")].length;
+  if (length < MIN_BACKUP_PASSPHRASE) return `Use at least ${MIN_BACKUP_PASSPHRASE} characters.`;
+  if (length > MAX_BACKUP_PASSPHRASE) return `Use at most ${MAX_BACKUP_PASSPHRASE} characters.`;
+  if (confirm !== undefined && confirm !== value) return "The two passphrases differ.";
+  return "";
+}
+
+const BACKUP_PHASES = {
+  scanning: "Checking the wardrobe",
+  writing: "Writing the backup file",
+  extracting: "Extracting",
+  verifying: "Verifying",
+  placing: "Moving the data into place",
+};
+
+/** "Writing the backup file · 12/30 files · 1.2 MB of 3.4 MB" for a `backup-progress` event. */
+export function formatBackupProgress(progress) {
+  if (!progress) return "";
+  const parts = [BACKUP_PHASES[progress.phase] ?? "Working"];
+  if (progress.files) parts.push(`${(progress.doneFiles ?? 0).toLocaleString("en-US")}/${progress.files.toLocaleString("en-US")} files`);
+  if (progress.bytes) parts.push(`${formatBytes(progress.doneBytes)} of ${formatBytes(progress.bytes)}`);
+  return parts.join(" · ");
+}
+
+/** "TEST", "PROD" or "Not set" for a backup's `aiMode`. */
+export function aiModeLabel(mode) {
+  if (mode === "test") return "TEST";
+  if (mode === "prod") return "PROD";
+  return "Not set";
+}
+
+/** Error codes after which the import card stays open (nothing changed). */
+export const BACKUP_RETRY_CODES = ["passphrase_invalid", "passphrase_required", "passphrase_weak", "settings_rejected"];

@@ -18,7 +18,18 @@ export const secretStatus = () => invoke("secret_status");
 export const secretSet = (name, value) => invoke("secret_set", { name, value });
 export const secretDelete = (name) => invoke("secret_delete", { name });
 export const appInfo = () => invoke("app_info");
-export const dataImport = (from, replace) => invoke("data_import", { from, replace });
+/**
+ * Imports a data folder or a backup file (.zip). `settings` (backup files only): null, or
+ * `{ groups: ["ai", "google-drive", "cloudflare-r2"], passphrase }`, used for this call only.
+ */
+export const dataImport = (from, replace, settings) => invoke("data_import", { from, replace, settings: settings ?? null });
+/** Exports to `to` (.zip). `options`: `{ settings, secrets, passphrase }`; the result lists setting names only. */
+export const dataExport = (to, options) => invoke("data_export", { to, options });
+/** What a backup file holds (no passphrase): `{ status: "inspected" | "failed", backup, archive, settings, groups }`. */
+export const backupInspect = (from) => invoke("backup_inspect", { from });
+export const pickBackupFile = () => invoke("pick_backup_file");
+/** A Save dialog proposing `fileName`; null when cancelled. */
+export const pickBackupDestination = (fileName) => invoke("pick_backup_destination", { fileName: fileName ?? null });
 export const cacheStatus = () => invoke("cache_status");
 export const cacheClearModels = () => invoke("cache_clear_models");
 export const pickDirectory = (title, start) => invoke("pick_directory", { title: title ?? null, start: start ?? null });
@@ -54,6 +65,12 @@ export function onServerState(handler) {
 /** Calls `handler(status)` on every `update-state` event. Returns an unsubscribe function. */
 export function onUpdateState(handler) {
   const unlisten = listen("update-state", (event) => handler(event.payload));
+  return () => { unlisten.then((stop) => stop()).catch(() => {}); };
+}
+
+/** Calls `handler(progress)` on every `backup-progress` event (`{ operation: "export" | "import", phase, files, doneFiles, bytes, doneBytes }`). */
+export function onBackupProgress(handler) {
+  const unlisten = listen("backup-progress", (event) => handler(event.payload));
   return () => { unlisten.then((stop) => stop()).catch(() => {}); };
 }
 
