@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../api.js";
-import { ErrorText, Section } from "../components.jsx";
+import { ErrorText } from "../components.jsx";
 import { useAction } from "../hooks.js";
 import { Markdown } from "../markdown.jsx";
 import { formatBytes, lastCheckLabel } from "../validation.js";
@@ -22,11 +22,13 @@ function useNow(intervalMs = 30_000) {
 }
 
 /**
- * The Updates screen. `updates` is the status from `update_state` and the
- * `update-state` event; `onStatus` stores a status a command returned.
- * Installing always needs the button: there is no automatic installation.
+ * The Updates card on the Status screen. `updates` is the status from
+ * `update_state` and the `update-state` event; `onStatus` stores a status a
+ * command returned. Installing always needs the button: there is no
+ * automatic installation. `id="updates"` is where the tray's
+ * "Check for updates…" scrolls to.
  */
-export function UpdatesSection({ updates, onStatus, info }) {
+export function UpdatesCard({ updates, onStatus, info }) {
   const { pending, error, run } = useAction();
   const now = useNow();
   const busy = Boolean(pending) || ["downloading", "ready"].includes(updates?.state);
@@ -42,30 +44,29 @@ export function UpdatesSection({ updates, onStatus, info }) {
   const checking = updates?.checking || pending === "check";
 
   return (
-    <Section id="updates" title="Updates">
-      <div className="card" aria-live="polite" data-testid="update-card">
-        <p>
-          This is Wardrobe <strong data-testid="current-version">v{updates?.current || info?.version || "…"}</strong>.
-          {updates?.updatedFrom && <> Updated from v{updates.updatedFrom}.</>}
-        </p>
-        <UpdateBody updates={updates} busy={busy} onInstall={install} onSkip={skip} />
-        <div className="actions">
-          <button type="button" className={updates?.state === "available" && !updates.skipped ? "secondary" : undefined} disabled={busy || checking} onClick={check}>
-            {checking ? "Checking…" : "Check for updates"}
-          </button>
-          <button type="button" className="secondary" onClick={() => api.openHelp("releases").catch(() => {})}>All releases</button>
-        </div>
-        <p className="muted" data-testid="last-check">{lastCheckLabel(updates, now)}</p>
-        {updates && !updates.autoCheck && (
-          <p className="muted">Automatic checks are off in this build. Use Check for updates.</p>
-        )}
-        <ErrorText>{error}</ErrorText>
+    <section className="card" id="updates" aria-labelledby="updates-title" aria-live="polite" data-testid="update-card">
+      <h3 id="updates-title">Updates</h3>
+      <p>
+        This is Wardrobe <strong data-testid="current-version">v{updates?.current || info?.version || "…"}</strong>.
+        {updates?.updatedFrom && <> Updated from v{updates.updatedFrom}.</>}
+      </p>
+      <UpdateBody updates={updates} busy={busy} onInstall={install} onSkip={skip} />
+      <div className="actions">
+        <button type="button" className={updates?.state === "available" && !updates.skipped ? "secondary" : undefined} disabled={busy || checking} onClick={check}>
+          {checking ? "Checking…" : "Check for updates"}
+        </button>
+        <button type="button" className="secondary" onClick={() => api.openHelp("releases").catch(() => {})}>All releases</button>
       </div>
+      <p className="muted" data-testid="last-check">{lastCheckLabel(updates, now)}</p>
+      {updates && !updates.autoCheck && (
+        <p className="muted">Automatic checks are off in this build. Use Check for updates.</p>
+      )}
+      <ErrorText>{error}</ErrorText>
       <p className="muted">
         Wardrobe checks for a new version shortly after it starts and every six hours while it runs. Nothing is installed until you choose Install and restart.
         The update replaces the whole app; your wardrobe, settings and keys stay where they are.
       </p>
-    </Section>
+    </section>
   );
 }
 

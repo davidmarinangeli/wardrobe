@@ -3,10 +3,11 @@ import * as api from "../api.js";
 import { ErrorText, PathRow, Section } from "../components.jsx";
 import { useAction, useCopy } from "../hooks.js";
 import { formatUptime, stateLabel } from "../validation.js";
+import { UpdatesCard } from "./UpdatesCard.jsx";
 
 const LOG_LINES = 500;
 
-export function StatusSection({ server, config, info }) {
+export function StatusSection({ server, config, info, updates, onUpdateStatus }) {
   const [health, setHealth] = useState(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logs, setLogs] = useState([]);
@@ -35,7 +36,6 @@ export function StatusSection({ server, config, info }) {
         <p className={`status status-${server?.state || "unknown"}`} data-testid="server-state">{stateLabel(server)}</p>
         {running && (
           <dl className="facts">
-            <dt>Version</dt><dd>{health?.version || server.version || "…"}</dd>
             <dt>Uptime</dt><dd>{health?.uptime != null ? formatUptime(health.uptime) : "…"}</dd>
             <dt>Address</dt><dd><code>{server.url}</code></dd>
           </dl>
@@ -55,6 +55,8 @@ export function StatusSection({ server, config, info }) {
         </div>
         <ErrorText>{error}</ErrorText>
       </div>
+
+      <UpdatesCard updates={updates} onStatus={onUpdateStatus} info={info} />
 
       <div className="card">
         <PathRow label="Data directory" path={config?.data_dir} location="data" platform={info?.platform} />

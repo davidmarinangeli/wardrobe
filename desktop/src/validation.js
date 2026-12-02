@@ -180,7 +180,9 @@ export function driveStatus(config, secrets) {
 export function sectionStatus(id, { config, secrets, server, updates } = {}) {
   switch (id) {
     case "status":
-      return server?.state === "failed" ? { kind: "error", label: "Server failed" } : null;
+      // A failed server outranks an update: both live on the Status screen.
+      if (server?.state === "failed") return { kind: "error", label: "Server failed" };
+      return updates?.state === "available" && !updates.skipped ? { kind: "info", label: "update available", text: "1" } : null;
     case "ai": {
       if (!config || !secrets) return null;
       // Same rule as secrets::has_provider_key: only the selected provider's key counts.
@@ -199,8 +201,6 @@ export function sectionStatus(id, { config, secrets, server, updates } = {}) {
     }
     case "remote":
       return config?.config?.remote_access ? { kind: "ok", label: "Remote access on" } : null;
-    case "updates":
-      return updates?.state === "available" && !updates.skipped ? { kind: "info", label: "update available", text: "1" } : null;
     default:
       return null;
   }

@@ -279,7 +279,17 @@ describe("control panel", () => {
     const badge = (label) => railItem(label).querySelector(".badge");
     expect(badge("AI provider").getAttribute("aria-label")).toBe("OpenAI key set");
     expect(badge("AI provider").classList.contains("badge--ok")).toBe(true);
-    for (const label of ["Status", "Storage", "Google Drive", "General", "Remote access", "Updates"]) expect(badge(label)).toBeNull();
+    for (const label of ["Status", "Storage", "Google Drive", "General", "Remote access"]) expect(badge(label)).toBeNull();
+  });
+
+  it("orders the rail in three groups separated by dividers", async () => {
+    fakeBackend();
+    await render(<App />);
+    const groups = [...container.querySelectorAll(".rail__groups > ul")]
+      .map((list) => [...list.querySelectorAll(".rail__label")].map((node) => node.textContent.trim()));
+    expect(groups).toEqual([["Status", "General", "AI provider"], ["Storage", "Google Drive"], ["Remote access"]]);
+    expect(container.querySelectorAll(".rail__groups > hr.rail__divider")).toHaveLength(2);
+    expect(railItem("Updates")).toBeUndefined();
   });
 
   it("flags the AI section while the selected provider has no key", async () => {
@@ -330,7 +340,7 @@ describe("updates", () => {
   it("checks on demand and offers the new version with its notes", async () => {
     const backend = fakeBackend();
     await render(<App />);
-    await click(railItem("Updates"));
+    await click(railItem("Status"));
     expect(container.querySelector('[data-testid="current-version"]').textContent).toBe("v1.0.0");
     expect(container.textContent).toContain("Wardrobe is up to date.");
     expect(container.querySelector('[data-testid="last-check"]').textContent).toBe("Not checked yet");
@@ -355,7 +365,7 @@ describe("updates", () => {
     const backend = fakeBackend({ update: AVAILABLE });
     await render(<App />);
     expect(container.querySelector('[aria-label="update available"]')).toBeTruthy();
-    await click(railItem("Updates"));
+    await click(railItem("Status"));
     await click(byText("button", "Skip this version"));
     expect(backend.calls).toContainEqual(["update_skip", { version: "1.0.1" }]);
     expect(container.textContent).toContain("You skipped v1.0.1.");
@@ -370,7 +380,7 @@ describe("updates", () => {
   it("follows update-state events: progress, then a failure that keeps this version", async () => {
     fakeBackend({ update: AVAILABLE });
     await render(<App />);
-    await click(railItem("Updates"));
+    await click(railItem("Status"));
     await act(async () => { await emit("update-state", { ...AVAILABLE, state: "downloading", received: 25, total: 100 }); });
     await settle();
     expect(container.textContent).toContain("Downloading v1.0.1… 25%");
@@ -382,26 +392,44 @@ describe("updates", () => {
     expect(byText("button", "Check for updates").disabled).toBe(false);
   });
 
-  it("opens on the Updates section from the URL fragment and on show-section", async () => {
+  it("opens the Updates card on Status from the URL fragment and on show-section", async () => {
     fakeBackend();
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
     window.location.hash = "#updates";
     try {
       await render(<App />);
-      expect(container.querySelector("#updates-title")).toBeTruthy();
+      expect(railItem("Status").getAttribute("aria-current")).toBe("page");
+      expect(container.querySelector("#updates")).toBeTruthy();
+      expect(scrolled).toHaveBeenCalledTimes(1);
     } finally {
       window.location.hash = "";
     }
-    await click(railItem("Status"));
-    expect(container.querySelector("#updates-title")).toBeNull();
+    await click(railItem("General"));
+    expect(container.querySelector("#updates")).toBeNull();
     await act(async () => { await emit("show-section", "updates"); });
     await settle();
-    expect(container.querySelector("#updates-title")).toBeTruthy();
+    expect(railItem("Status").getAttribute("aria-current")).toBe("page");
+    expect(container.querySelector("#updates")).toBeTruthy();
+    expect(scrolled).toHaveBeenCalledTimes(2);
+    delete Element.prototype.scrollIntoView;
+  });
+
+  it("shows the update badge on Status, unless the server failed", async () => {
+    fakeBackend({ update: AVAILABLE });
+    await render(<App />);
+    const badge = () => railItem("Status").querySelector(".badge");
+    expect(badge().getAttribute("aria-label")).toBe("update available");
+    expect(badge().textContent).toBe("1");
+    await act(async () => { await emit("server-state", { state: "failed", port: 5173, reason: "boom", lastLines: [] }); });
+    await settle();
+    expect(badge().getAttribute("aria-label")).toBe("Server failed");
   });
 
   it("keeps a running check's result when a joined check replies late", async () => {
     fakeBackend({ checkResult: { ...UP_TO_DATE, checking: true }, eventBeforeReply: AVAILABLE });
     await render(<App />);
-    await click(railItem("Updates"));
+    await click(railItem("Status"));
     await click(byText("button", "Check for updates"));
     await settle();
     expect(container.textContent).toContain("Wardrobe v1.0.1 is available");
@@ -426,6 +454,11 @@ describe("updates", () => {
     expect(sectionStatus("remote", { config: config({ remote_access: true }) }).kind).toBe("ok");
     expect(sectionStatus("status", { server: { state: "running" } })).toBeNull();
     expect(sectionStatus("status", { server: { state: "failed" } }).kind).toBe("error");
+    const available = { state: "available", version: "1.0.1", skipped: false };
+    expect(sectionStatus("status", { server: { state: "running" }, updates: available }).kind).toBe("info");
+    expect(sectionStatus("status", { server: { state: "running" }, updates: { ...available, skipped: true } })).toBeNull();
+    expect(sectionStatus("status", { server: { state: "failed" }, updates: available }).kind).toBe("error");
+    expect(sectionStatus("updates", { updates: available })).toBeNull();
     expect(sectionStatus("storage", { config: config(), secrets: {} })).toBeNull();
     expect(sectionStatus("general", { config: config(), secrets: {} })).toBeNull();
   });

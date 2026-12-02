@@ -587,7 +587,7 @@ pub fn install_update(app: &AppHandle) -> Result<UpdateStatus, String> {
 }
 
 /// Tray "Check for updates…" / "Update to vX.Y.Z…": opens the Updates
-/// section, and starts a manual check unless an update is already offered.
+/// card on the Status screen, and starts a manual check unless an update is already offered.
 /// Installing always needs the panel's button.
 pub fn tray_updates_clicked(app: &AppHandle) {
     if let Err(error) = windows::open_control_at(app, Some(windows::SECTION_UPDATES)) {

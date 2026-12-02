@@ -23,7 +23,8 @@ pub const MENU_SETTINGS: &str = "settings";
 pub const MENU_UPDATES: &str = "check-for-updates";
 pub const MENU_QUIT: &str = "quit";
 
-/// Control-panel sections the shell can open directly (the panel's `SECTIONS` ids).
+/// Targets the shell can open directly in the control panel: a `SECTIONS` id,
+/// or `updates`, which the panel maps to the Updates card on the Status screen.
 pub const SECTION_UPDATES: &str = "updates";
 /// Emitted to an open control window: `payload` is the section id to show.
 pub const SHOW_SECTION_EVENT: &str = "show-section";

@@ -162,9 +162,9 @@ The installed bundle is never written to.
 
 ## Control panel
 
-The control window (tray › Settings…) has the sections Status, AI provider,
-Storage, Google Drive, General, Remote access and Updates. It replaces `.env`
-editing:
+The control window (tray › Settings…) has the sections Status (server, updates,
+folders and log), General and AI provider, then Storage and Google Drive, then
+Remote access. It replaces `.env` editing:
 
 - API keys and the Google Drive client secret go to the OS keychain and reach
   the server only as environment variables. The panel only ever sees
@@ -200,11 +200,12 @@ The app updates itself from the latest GitHub release with
 - It reads
   `https://github.com/davidmarinangeli/wardrobe/releases/latest/download/latest.json`
   15 s after launch, every 6 hours while running, from the tray item
-  **Check for updates…** and from **Check for updates** in Settings › Updates.
+  **Check for updates…** and from **Check for updates** in Settings › Status.
   Drafts and prereleases are invisible to `releases/latest`.
-- A newer version shows in Settings › Updates with its release notes, an
+- A newer version shows in the Updates card of Settings › Status (the Status
+  item in the rail gets a "1" badge) with its release notes, an
   **Install and restart** button and **Skip this version**. The tray item then
-  reads **Update to vX.Y.Z…** (not for a skipped version) and opens that screen.
+  reads **Update to vX.Y.Z…** (not for a skipped version) and opens that card.
   Nothing installs without the click.
 - Install downloads and verifies the update while the server keeps running,
   then stops the server, installs and restarts. On Windows the NSIS installer
