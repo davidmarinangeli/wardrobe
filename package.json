@@ -10,6 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node --env-file-if-exists=.env scripts/server.mjs",
+    "export-data": "node --env-file-if-exists=.env scripts/server.mjs export-data",
     "check": "npm test && npm run build",
     "test": "node --test test/*.test.mjs",
     "bulk-import": "node --env-file=.env scripts/bulk-import.mjs",

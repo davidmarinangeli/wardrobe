@@ -1,10 +1,11 @@
 import path from "node:path";
 
 // Private control directories inside the data folder: Google Drive OAuth and
-// sync state, and Cloudflare R2 sync and restore state. Neither is ever
-// archive content, served statically or copied by a build.
+// sync state, Cloudflare R2 sync and restore state, and the local backup
+// working area (hard links of an export in progress, import staging). None is
+// ever archive content, served statically or copied by a build.
 const GOOGLE_DRIVE_COMPONENT = ".google-drive";
-const PRIVATE_DIRECTORY_COMPONENTS = Object.freeze([GOOGLE_DRIVE_COMPONENT, ".cloudflare-r2"]);
+const PRIVATE_DIRECTORY_COMPONENTS = Object.freeze([GOOGLE_DRIVE_COMPONENT, ".cloudflare-r2", ".local-backup"]);
 
 function components(value) {
   return path.resolve(value).split(path.sep).map((component) => component.toLowerCase());

@@ -214,18 +214,25 @@ function activeLease(dataDir) {
   return context?.root === root ? context : null;
 }
 
-export async function withArchiveWriteLease(dataDir, task) {
+/**
+ * Runs `task` inside a writer lease for the archive root. With
+ * `notify: false` the release does not call the `onArchiveWritten`
+ * listeners: for a lease that only reads (the local backup capture), so a
+ * read never starts a sync cycle. An inherited lease runs the task directly
+ * and never notifies on its own.
+ */
+export async function withArchiveWriteLease(dataDir, task, { notify = true } = {}) {
   if (typeof task !== "function") throw new TypeError("Archive writer task is required");
   const root = path.resolve(dataDir);
   const inherited = activeLease(root);
   if (inherited) return task(inherited);
-  const run = runWithNewWriteLease(root, task);
+  const run = runWithNewWriteLease(root, task, { notify });
   writersInFlight.add(run);
   run.finally(() => writersInFlight.delete(run)).catch(() => {});
   return run;
 }
 
-async function runWithNewWriteLease(root, task) {
+async function runWithNewWriteLease(root, task, { notify = true } = {}) {
   await ensureArchiveRecovered(root);
   const lease = await acquireWriter(root);
   const context = { root, lease, background: new Set() };
@@ -236,7 +243,7 @@ async function runWithNewWriteLease(root, task) {
   finally {
     await drainBackground(context);
     await releaseWriter(lease);
-    notifyArchiveWritten(root);
+    if (notify) notifyArchiveWritten(root);
   }
 }
 

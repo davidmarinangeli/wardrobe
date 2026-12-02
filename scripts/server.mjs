@@ -8,6 +8,8 @@
  *     [--allowed-hosts a.example,.ts.net] [--watch-stdin auto|on|off]
  *   node scripts/server.mjs import-data --from <dir> --to <dataDir> [--replace]
  *   node scripts/server.mjs r2-export --to <dir>
+ *   node scripts/server.mjs export-data --to <file.zip> [--data-dir <dir>] [--root <dir>]
+ *     [--settings] [--secrets] [--passphrase-stdin] [--source cli|desktop] [--force] [--progress]
  *
  * Prints `wardrobe-server listening on http://<host>:<port>` and then `READY`
  * on its own line once it accepts requests. SIGINT, SIGTERM, SIGHUP (and SIGBREAK on
@@ -352,6 +354,7 @@ export async function startServer(options = {}) {
 const HELP = `Usage: node scripts/server.mjs [options]
        node scripts/server.mjs import-data --from <dir> --to <dataDir> [--replace]
        node scripts/server.mjs r2-export --to <dir>
+       node scripts/server.mjs export-data --to <file.zip> [--settings] [--secrets] [--force]
 
   --port <n>             Port to listen on (default ${DEFAULT_PORT}; 0 picks a free port)
   --host <addr>          Address to bind (default ${DEFAULT_HOST})
@@ -368,7 +371,8 @@ const HELP = `Usage: node scripts/server.mjs [options]
 Environment: ${MANAGED_CONFIG_ENV}=1 hands AI keys and the provider to the
 Wardrobe desktop app, so the web UI stops writing .env.
 Run "import-data --help" for the data folder import command and
-"r2-export --help" to copy the Cloudflare R2 backup into a data folder.
+"r2-export --help" to copy the Cloudflare R2 backup into a data folder and
+"export-data --help" to write a local backup zip.
 `;
 
 function stdinIsPipe() {
@@ -382,6 +386,7 @@ export async function main(argv = process.argv.slice(2)) {
   // A subcommand, not a flag, so the server's own flags stay strict.
   if (argv[0] === "import-data") return runImportDataCli(argv.slice(1));
   if (argv[0] === "r2-export") return (await import("./cloudflare-r2-export.mjs")).runR2ExportCli(argv.slice(1));
+  if (argv[0] === "export-data") return (await import("./local-backup-export.mjs")).runExportDataCli(argv.slice(1), { appVersion: readVersion() });
   let parsed;
   try {
     parsed = parseArgs({

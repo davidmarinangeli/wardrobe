@@ -36,3 +36,7 @@ docs/screenshots/*.mov
 
 # Private Cloudflare R2 sync, restore and connection-test state (never archived).
 .cloudflare-r2/
+
+# Private local backup working area: hard links of an export in progress and
+# import staging (never archived).
+.local-backup/
