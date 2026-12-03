@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
 import { buildArchiveInventory, validateArchive } from "../scripts/archive-store.mjs";
-import { IMPORT_DATA_EXIT, importDataFolder, runImportDataCli } from "../scripts/data-import.mjs";
+import {
+  cleanStaleImportStagings, createImportStaging, IMPORT_DATA_EXIT, importDataFolder, releaseImportStaging, runImportDataCli, STAGING_OWNER_FILE,
+} from "../scripts/data-import.mjs";
 import { exportBackupToFile } from "../scripts/local-backup-export.mjs";
 import { CONFIG_ENTRY, LocalBackupError, MANIFEST_ENTRY, SECRETS_ENTRY } from "../scripts/local-backup-format.mjs";
 import {
@@ -206,6 +208,7 @@ test("roundtrip: export-data → import-data --from <zip> into an empty folder i
   assert.ok((await validateArchive(target, imported)).valid);
 
   const phases = stderr.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).progress?.phase);
+  assert.equal(phases[0], "verifying", "the first progress line comes before any work");
   for (const phase of ["extracting", "verifying", "placing"]) assert.ok(phases.includes(phase), `progress phase ${phase} in ${phases}`);
 });
 
@@ -418,6 +421,213 @@ test("import-data refuses a target in use by a live process, a full disk and an 
   assert.equal(usage.code, "usage");
   assert.equal(usage.from, path.join(unpacked, "data"));
   assert.ok(usage.message.includes(path.join(unpacked, "data")));
+});
+
+// ---------------------------------------------------------------- staging left by a killed import
+
+const DEAD_PID = 2 ** 31 - 2;
+const HOUR = 60 * 60 * 1000;
+
+const ownerOf = (pid, { createdAt = Date.now(), token = randomUUID() } = {}) => ({ pid, token, createdAt });
+
+/**
+ * A staging folder as an import leaves it: `owner` is its record (an object,
+ * raw text, or null for none), `payload` a folder with a file in it (null for
+ * none), `ageMs` how old its mtime is.
+ */
+async function makeStaging(directory, { owner = null, ageMs = 0, payload = "staged" } = {}) {
+  await mkdir(directory, { recursive: true });
+  if (payload) {
+    await mkdir(path.join(directory, payload));
+    await writeFile(path.join(directory, payload, "library.json"), "{}");
+  }
+  if (owner !== null) await writeFile(path.join(directory, STAGING_OWNER_FILE), typeof owner === "string" ? owner : JSON.stringify(owner));
+  if (ageMs) {
+    const when = new Date(Date.now() - ageMs);
+    await utimes(directory, when, when);
+  }
+  return directory;
+}
+
+/** A link to a folder (a junction on Windows), or null where it cannot be made. */
+async function linkFolder(target, link) {
+  try {
+    await symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+    return link;
+  } catch {
+    return null;
+  }
+}
+
+test("cleanStaleImportStagings removes only the stagings of finished or dead imports into that target", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-staging-");
+  const parent = path.join(base, "parent");
+  const target = path.join(parent, "data");
+  const at = (name) => path.join(parent, name);
+  const removed = [
+    await makeStaging(at(".data.import-20260101T000000Z"), { owner: ownerOf(DEAD_PID) }),
+    // This process, with a token it no longer uses (its removal failed).
+    await makeStaging(at(".data.import-20260101T000001Z"), { owner: ownerOf(process.pid) }),
+    // No record (killed before writing it, or an older version), and old.
+    await makeStaging(at(".data.import-20260101T000002Z"), { ageMs: 2 * HOUR }),
+    // A record cut short by the kill, and old.
+    await makeStaging(at(".data.import-20260101T000003Z"), { owner: "", ageMs: 2 * HOUR }),
+    // A live pid, but no import runs a week: the pid was reused.
+    await makeStaging(at(".data.import-20260101T000004Z"), { owner: ownerOf(process.ppid, { createdAt: Date.now() - 8 * 24 * HOUR }) }),
+    await makeStaging(at(".DATA.import-20260101T000005Z"), { owner: ownerOf(DEAD_PID) }),
+  ];
+  const kept = [
+    // An import of another live process.
+    await makeStaging(at(".data.import-20260101T000006Z-1"), { owner: ownerOf(process.ppid) }),
+    // No record yet, but fresh: maybe an import between mkdir and the record.
+    await makeStaging(at(".data.import-20260101T000007Z")),
+    await makeStaging(at("data.before-import-20260101T000000Z"), { owner: ownerOf(DEAD_PID), ageMs: 2 * HOUR }),
+    await makeStaging(at(".data.importX"), { ageMs: 2 * HOUR }),
+    await makeStaging(at(".other.import-20260101T000000Z"), { owner: ownerOf(DEAD_PID) }),
+    await makeStaging(at(".data.import-2026"), { ageMs: 2 * HOUR }),
+    await makeStaging(at(".data.import-20260101T000008Z-100"), { owner: ownerOf(DEAD_PID) }),
+  ];
+  await writeFile(at(".data.import-20260101T000009Z"), "a file with a staging name");
+  const elsewhere = await makeStaging(path.join(base, "elsewhere"), { owner: ownerOf(DEAD_PID), ageMs: 2 * HOUR });
+  const link = await linkFolder(elsewhere, at(".data.import-20260101T000010Z"));
+  // The source of the running import, inside a dead staging (an attempt to
+  // recover a killed run's copy): named directly and through a link.
+  const holder = await makeStaging(at(".data.import-20260101T000011Z"), { owner: ownerOf(DEAD_PID) });
+  const linkedHolder = await makeStaging(at(".data.import-20260101T000012Z"), { owner: ownerOf(DEAD_PID) });
+  const alias = await linkFolder(linkedHolder, path.join(base, "alias"));
+  const keep = [path.join(holder, "staged"), ...(alias ? [path.join(alias, "staged")] : [])];
+
+  const names = await cleanStaleImportStagings(target, { keep });
+  assert.deepEqual(names.sort(), removed.map((directory) => path.basename(directory)).sort());
+  for (const directory of removed) assert.ok(!(await exists(directory)), `${path.basename(directory)} removed`);
+  for (const directory of kept) assert.ok(await exists(path.join(directory, "staged", "library.json")), `${path.basename(directory)} kept`);
+  assert.ok(await exists(at(".data.import-20260101T000009Z")), "a file is never removed");
+  if (link) assert.ok(await exists(link), "a link is never removed");
+  assert.ok(await exists(path.join(elsewhere, "staged", "library.json")), "nor what it points to");
+  assert.ok(await exists(path.join(holder, "staged", "library.json")), "the source of the running import is kept");
+  assert.ok(await exists(path.join(linkedHolder, "staged", "library.json")), "also when it is named through a link");
+
+  // Without `keep` they are leftovers like the others; a missing folder has none.
+  const holders = [holder, ...(alias ? [linkedHolder] : [])].map((directory) => path.basename(directory));
+  assert.deepEqual((await cleanStaleImportStagings(target)).sort(), holders.sort());
+  assert.deepEqual(await cleanStaleImportStagings(path.join(base, "missing", "data")), []);
+});
+
+test("a staging of an import running in this process is kept, whatever the spelling of the target, until it is released", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-staging-live-");
+  const target = path.join(base, "data");
+  const first = await createImportStaging(target, "20260101T000000Z");
+  const second = await createImportStaging(target, "20260101T000000Z");
+  try {
+    assert.equal(first.root, path.join(base, ".data.import-20260101T000000Z"));
+    assert.equal(second.root, `${first.root}-1`, "a second import in the same second gets its own folder");
+    const owner = JSON.parse(await readFile(path.join(first.root, STAGING_OWNER_FILE), "utf8"));
+    assert.equal(owner.pid, process.pid);
+    assert.equal(owner.token, first.token);
+    assert.ok(Number.isFinite(owner.createdAt));
+
+    // What a failed removal leaves: a folder with the record of a staging this process still uses.
+    const leftover = path.join(base, ".data.import-20260101T000001Z");
+    await mkdir(leftover);
+    await copyFile(path.join(first.root, STAGING_OWNER_FILE), path.join(leftover, STAGING_OWNER_FILE));
+    const spelled = process.platform === "win32" ? target.toUpperCase() : target;
+    assert.deepEqual(await cleanStaleImportStagings(spelled, { now: () => Date.now() + 2 * HOUR }), []);
+    for (const directory of [first.root, second.root, leftover]) assert.ok(await exists(directory));
+
+    await releaseImportStaging(first);
+    assert.ok(!(await exists(first.root)));
+    assert.deepEqual(await cleanStaleImportStagings(spelled), [path.basename(leftover)]);
+    assert.ok(await exists(second.root), "the other import's staging stays");
+  } finally {
+    await releaseImportStaging(first);
+    await releaseImportStaging(second);
+  }
+});
+
+/** Makes `file` unreadable; false when it stays readable (root, or no permissions on this file system). */
+async function denyRead(file) {
+  if (process.platform === "win32") {
+    try { execFileSync("icacls", [file, "/deny", "*S-1-1-0:(R)"], { stdio: "ignore" }); } catch { return false; }
+  } else {
+    await chmod(file, 0o000);
+  }
+  try {
+    await readFile(file);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function allowRead(file) {
+  if (process.platform === "win32") execFileSync("icacls", [file, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
+  else await chmod(file, 0o600);
+}
+
+test("a staging whose owner record exists but cannot be read is left alone, whatever its age", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-staging-unreadable-");
+  const target = path.join(base, "data");
+  const week = 8 * 24 * HOUR;
+  const staging = await makeStaging(path.join(base, ".data.import-20260101T000000Z"), {
+    owner: ownerOf(DEAD_PID, { createdAt: Date.now() - week }),
+    ageMs: week,
+  });
+  const record = path.join(staging, STAGING_OWNER_FILE);
+  if (!(await denyRead(record))) {
+    await allowRead(record).catch(() => {});
+    t.skip("the owner record stays readable here");
+    return;
+  }
+  try {
+    assert.deepEqual(await cleanStaleImportStagings(target), []);
+    assert.ok(await exists(path.join(staging, "staged", "library.json")));
+  } finally {
+    await allowRead(record);
+  }
+  assert.deepEqual(await cleanStaleImportStagings(target), [path.basename(staging)], "removed once its record reads as a dead owner");
+});
+
+test("import-data removes the staging a killed run left, before checking space, and never its own source", async (t) => {
+  const { base, zip } = await makeBackup(t);
+  const source = path.join(base, "folder-source");
+  await seedBackupArchive(source, { decoys: false });
+  const leftover = (parent) => makeStaging(path.join(parent, ".data.import-20260101T000000Z"), { owner: ownerOf(DEAD_PID) });
+
+  for (const [label, from] of [["folder", source], ["zip", zip]]) {
+    const parent = path.join(base, `fresh-${label}`);
+    await leftover(parent);
+    const run = await runImport(["--from", from, "--to", path.join(parent, "data")], { cwd: base });
+    assert.equal(run.code, IMPORT_DATA_EXIT.ok, run.stderr);
+    assert.deepEqual(await readdir(parent), ["data"], `${label}: only the imported data is left`);
+  }
+
+  const target = await makeTarget(base);
+  await leftover(path.dirname(target));
+  const now = () => new Date("2026-12-02T10:15:00.000Z");
+  const replaced = await runImport(["--from", zip, "--to", target, "--replace"], { cwd: base, now });
+  assert.equal(replaced.code, IMPORT_DATA_EXIT.ok, replaced.stderr);
+  assert.deepEqual((await readdir(path.dirname(target))).sort(), ["data", "data.before-import-20261202T101500Z"]);
+
+  // The space check already sees the space the leftover held, and a refused import still frees it.
+  const full = path.join(base, "full");
+  const fullLeftover = await leftover(full);
+  let leftoverAtSpaceCheck = null;
+  const statfs = async () => {
+    leftoverAtSpaceCheck = await exists(fullLeftover);
+    return { bavail: 1024, bsize: 4096 };
+  };
+  const refused = await runImport(["--from", zip, "--to", path.join(full, "data")], { cwd: base, statfs });
+  assert.equal(errorOf(refused.stderr).code, "insufficient_space");
+  assert.equal(leftoverAtSpaceCheck, false, "the leftover was gone before the space check");
+  assert.deepEqual(await readdir(full), []);
+
+  // Recovering the copy a killed run staged: the folder holding it is the source, never a leftover.
+  const recover = path.join(base, "recover");
+  const holder = await makeStaging(path.join(recover, ".data.import-20260101T000000Z"), { owner: ownerOf(DEAD_PID), payload: null });
+  await seedBackupArchive(path.join(holder, "staged"), { decoys: false });
+  const recovered = await runImport(["--from", path.join(holder, "staged"), "--to", path.join(recover, "data")], { cwd: base });
+  assert.equal(recovered.code, IMPORT_DATA_EXIT.ok, recovered.stderr);
+  assert.ok(await exists(path.join(holder, "staged", "library.json")), "the source was not removed");
 });
 
 // ---------------------------------------------------------------- settings

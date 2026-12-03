@@ -76,6 +76,7 @@ node scripts/server.mjs import-data --from ~/Backups/wardrobe.zip --to data --re
 - Every file is verified (size and SHA-256 against the manifest) while it is extracted directly next to the target; nothing is placed until everything checked out.
 - `--settings apply` writes the backup's settings to `<root>/.env` (default: the current directory) after the data is in place. Groups are `ai`, `google-drive` and `cloudflare-r2`; each is applied whole or not at all, and only the keys it carries are written (other lines of `.env` stay). If a chosen group has secrets, the passphrase is asked for on a terminal or read with `--passphrase-stdin`. A key also set in the process environment wins over `.env` and is reported in `settings.shadowed`.
 - A plain folder works too: `--from <dir>` with a data folder (a clone's `data/`, an `r2-export`, or the `data/` folder of an unzipped backup).
+- The copy is staged in a hidden folder next to the target, `.<data>.import-<timestamp>`, with a small `owner.json` (the process id). If `import-data` is interrupted (killed, a power loss, the desktop app's timeout) that folder stays, as large as the archive; the next `import-data` into the same folder, before checking the free space, and the next server start remove it once the process that made it has ended. A folder without `owner.json` is removed once it is an hour old, one whose `owner.json` is more than seven days old even if its process id now belongs to another program, and one whose `owner.json` exists but cannot be read is left for a later run. A staging folder that holds the `--from` source is never removed, and `<data>.before-import-*` folders never are.
 
 ### Desktop app
 
@@ -118,7 +119,7 @@ HTTP API (same origin only, `409 managed_by_desktop` in the desktop app):
 | Import (command line, desktop) | S plus the margin on the target's volume. The previous data is renamed, not copied. |
 | Import from the web | The upload (S) and its extraction (S) side by side until the zip is deleted, then a rollback copy of the current archive (L) during the swap: at most `max(2S, S + L)` plus the margin, on the data folder's volume. |
 
-The commands check the free space first and fail with `insufficient_space` (`requiredBytes`, `availableBytes`) before writing anything.
+The commands check the free space first and fail with `insufficient_space` (`requiredBytes`, `availableBytes`) before writing anything. `import-data` first removes the staging folder an interrupted run left next to the target (see [Import from the command line](#command-line-web-installation)), so the space it held counts.
 
 ## 7. Command line reference
 

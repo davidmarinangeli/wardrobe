@@ -6,19 +6,10 @@ Quando un limite viene risolto, toglilo da questo file nello stesso commit.
 
 | # | Limite | Dove | Effetto |
 | --- | --- | --- | --- |
-| 1 | Un `import-data` ucciso lascia la cartella di staging | CLI, desktop | Spazio su disco occupato |
 | 2 | Dopo `recovery_required` l'import web resta bloccato fino al riavvio | Web | Serve riavviare il server; manca una procedura manuale se il recovery non riesce |
 | 3 | L'import web non conserva i dati precedenti | Web | Nessun ritorno indietro dopo il commit |
 | 5 | Il confronto dei nomi senza maiuscole è approssimato | Formato, zip | Casi limite con nomi non ASCII |
 | 6 | Il controllo "sync Google Drive attiva" vale "spenta" se lo stato non si legge | Web | Un import può partire con Drive attivo |
-
-## 1. Staging lasciato da un `import-data` ucciso
-
-`import-data` prepara l'archivio in una cartella nascosta accanto alla destinazione, `.<nome-cartella-dati>.import-<timestamp>` (`replaceDataDir` in [scripts/data-import.mjs](../scripts/data-import.mjs)), e la rimuove in un `finally`. Se il processo viene ucciso (kill, spegnimento, timeout dell'app desktop) il `finally` non gira e la cartella resta: può essere grande quanto l'archivio e nessuno la rimuove. Il comportamento esisteva già per l'import da cartella; ora vale anche per l'import da zip.
-
-- **Come accorgersene**: una cartella `.data.import-…` accanto a `data/` (o accanto alla cartella dati dell'app desktop).
-- **Rimedio oggi**: cancellarla a mano, a server fermo.
-- **Possibile gestione**: all'avvio di `import-data` rimuovere gli staging più vecchi di una soglia, come fa `cleanStaleExports` per gli export; serve un criterio che non tocchi un import ancora in corso.
 
 ## 2. `recovery_required` blocca l'import web fino al riavvio
 

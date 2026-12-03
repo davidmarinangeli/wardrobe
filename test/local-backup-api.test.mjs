@@ -8,7 +8,7 @@ import {
   isAdmissionExempt, isLocalBackupRoute, isR2AdmissionExempt, withArchiveMaintenance,
 } from "../scripts/archive-coordinator.mjs";
 import { buildArchiveInventory } from "../scripts/archive-store.mjs";
-import { importDataFolder } from "../scripts/data-import.mjs";
+import { importDataFolder, STAGING_OWNER_FILE } from "../scripts/data-import.mjs";
 import { localBackupApi } from "../scripts/local-backup-api.mjs";
 import { CONFIG_ENTRY, MANIFEST_ENTRY, parseManifest, SECRETS_ENTRY } from "../scripts/local-backup-format.mjs";
 import { startServer } from "../scripts/server.mjs";
@@ -414,4 +414,27 @@ test("files under .local-backup/ are never served", async (t) => {
   assert.equal(await run("/data/.local-backup/export/y/b.png"), 404);
   assert.equal(await run("/data/visible.txt"), "next");
   assert.ok(dataDir);
+});
+
+test("the server start removes the staging a killed import-data left next to the data folder, not a live one", async (t) => {
+  const { root } = await makeRoot(t);
+  const staging = async (name, pid) => {
+    const directory = path.join(root, name);
+    await mkdir(path.join(directory, "data"), { recursive: true });
+    await writeFile(path.join(directory, "data", "library.json"), "{}");
+    await writeFile(path.join(directory, STAGING_OWNER_FILE), JSON.stringify({ pid, token: "t", createdAt: Date.now() }));
+    return directory;
+  };
+  const dead = await staging(".data.import-20260101T000000Z", 2 ** 31 - 2);
+  const live = await staging(".data.import-20260101T000001Z", process.ppid);
+  await start(t, root);
+  // The sweep is not awaited by the start: wait for it. It judges every
+  // folder before removing any, so once the dead one is gone the live one
+  // has been judged too.
+  for (let attempt = 0; attempt < 250 && (await readdir(root)).includes(path.basename(dead)); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const names = await readdir(root);
+  assert.ok(!names.includes(path.basename(dead)), "the staging of a dead import is removed");
+  assert.ok(names.includes(path.basename(live)), "the staging of a running import is kept");
 });

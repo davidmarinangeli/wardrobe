@@ -11,21 +11,25 @@
  * The copy is staged next to the target and verified before it is renamed into
  * place, so a failed import leaves the target as it was. A zip is extracted
  * straight into that staging folder (one copy), each file verified against the
- * backup's manifest. When the target already held an archive, the staged one
- * gets an archive generation above it (open tabs then take the imported state
- * instead of discarding it as older). With `--settings apply` the settings a
- * backup carries are written to `<root>/.env` once the data is in place. The
- * server must not be running on `<dataDir>` while this runs.
+ * backup's manifest. The staging folder carries an owner record (`owner.json`):
+ * one left by a killed run is removed by the next import into the same folder
+ * and at server start (`cleanStaleImportStagings`). When the target already
+ * held an archive, the staged one gets an archive generation above it (open
+ * tabs then take the imported state instead of discarding it as older). With
+ * `--settings apply` the settings a backup carries are written to
+ * `<root>/.env` once the data is in place. The server must not be running on
+ * `<dataDir>` while this runs.
  *
  * Exit codes: 0 imported (JSON summary on stdout), 1 unexpected failure,
  * 2 usage error, invalid source or wrong passphrase (report on stderr),
  * 3 the target already holds a wardrobe and --replace was not given.
  */
-import { lstat, mkdir, readdir, rename, rm, rmdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { groupOfKey } from "../shared/portable-settings.mjs";
-import { archiveActivity } from "./archive-coordinator.mjs";
+import { archiveActivity, processAlive } from "./archive-coordinator.mjs";
 import { buildArchiveInventory, createArchiveSnapshot, hashArchiveFile, validateArchive } from "./archive-store.mjs";
 import { catalogGeneration, transformRestoredArchive } from "./archive-transaction.mjs";
 import { LocalBackupError, localBackupErrorPayload } from "./local-backup-format.mjs";
@@ -68,6 +72,162 @@ async function freeSibling(base) {
     if (!(await lstatOrNull(candidate))) return candidate;
   }
   throw new DataImportError("target_busy", `Could not find a free name next to ${base}`);
+}
+
+/** The owner record in an import staging folder: `{ pid, token, createdAt }`. */
+export const STAGING_OWNER_FILE = "owner.json";
+/** A staging folder without an owner record is a leftover once it is this old (killed before writing it, or made by an older version). */
+export const STALE_IMPORT_STAGING_MS = 60 * 60 * 1000;
+/** No import runs this long: an older staging is a leftover even if its pid now belongs to another live program. */
+export const MAX_IMPORT_STAGING_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_OWNER_BYTES = 4 * 1024;
+/** `readStagingOwner`: the record exists but could not be read now (the folder is left for a later sweep). */
+const UNREADABLE_OWNER = Symbol("unreadable owner");
+
+/**
+ * Owner tokens of the stagings the imports of this process are using. It
+ * lives on `globalThis` because Vite bundles the config with these scripts
+ * inlined: the server's copy of this module and one imported directly must
+ * share it.
+ */
+const activeStagings = (globalThis[Symbol.for("wardrobe.data-import.active-stagings")] ??= new Set());
+
+/**
+ * Creates the staging folder `<parent>/.<name>.import-<stamp>[-N]` of an
+ * import into `target`, exclusively (two imports never share one), and writes
+ * its owner record. Resolves `{ root, token }`; release it with
+ * `releaseImportStaging`.
+ */
+export async function createImportStaging(target, stamp) {
+  const base = path.join(path.dirname(target), `.${path.basename(target)}.import-${stamp}`);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const root = attempt ? `${base}-${attempt}` : base;
+    try { await mkdir(root, { mode: 0o700 }); }
+    catch (error) { if (error.code === "EEXIST") continue; throw error; }
+    const token = randomUUID();
+    // In the set before the record exists: a sweep of this process never sees it as released.
+    activeStagings.add(token);
+    try {
+      const handle = await open(path.join(root, STAGING_OWNER_FILE), "wx", 0o600);
+      try { await handle.writeFile(`${JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })}\n`); }
+      finally { await handle.close(); }
+    } catch (error) {
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});
+      activeStagings.delete(token);
+      throw error;
+    }
+    return { root, token };
+  }
+  throw new DataImportError("target_busy", `Could not find a free name next to ${base}`);
+}
+
+/** Removes a staging folder, then releases its token: a folder whose removal failed is a leftover for the next sweep. */
+export async function releaseImportStaging({ root, token }) {
+  await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});
+  activeStagings.delete(token);
+}
+
+/**
+ * The owner record of a staging folder: `{ pid, token, createdAt }`, `null`
+ * when there is no usable one (missing, not a regular file, too large, not
+ * JSON, no valid pid), `UNREADABLE_OWNER` on any other read error.
+ */
+async function readStagingOwner(directory) {
+  const file = path.join(directory, STAGING_OWNER_FILE);
+  let bytes;
+  try {
+    const info = await lstat(file);
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_OWNER_BYTES) return null;
+    bytes = await readFile(file);
+  } catch (error) {
+    return error.code === "ENOENT" ? null : UNREADABLE_OWNER;
+  }
+  if (bytes.length > MAX_OWNER_BYTES) return null;
+  let value;
+  try { value = JSON.parse(bytes.toString("utf8")); } catch { return null; }
+  if (!value || typeof value !== "object" || !Number.isSafeInteger(value.pid) || value.pid < 1) return null;
+  return {
+    pid: value.pid,
+    token: typeof value.token === "string" ? value.token : null,
+    createdAt: Number.isFinite(value.createdAt) ? value.createdAt : null,
+  };
+}
+
+function stagingIsStale(owner, info, now) {
+  if (!owner) return now - info.mtimeMs > STALE_IMPORT_STAGING_MS;
+  // This process (also a server that got the pid of a killed import): stale once released.
+  if (owner.pid === process.pid) return !activeStagings.has(owner.token);
+  if (!processAlive(owner.pid)) return true;
+  return now - (owner.createdAt ?? info.mtimeMs) > MAX_IMPORT_STAGING_AGE_MS;
+}
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A path compared the way the file system does: NFC, and without case on Windows and macOS. */
+function foldPath(value) {
+  const normal = value.normalize("NFC");
+  return process.platform === "win32" || process.platform === "darwin" ? normal.toLowerCase() : normal;
+}
+
+/** Each path as given and, when it exists, through its links. */
+async function withRealPaths(paths) {
+  const out = [];
+  for (const entry of paths) {
+    const resolved = path.resolve(entry);
+    out.push(resolved);
+    const real = await realpath(resolved).catch(() => null);
+    if (real && real !== resolved) out.push(real);
+  }
+  return out;
+}
+
+/**
+ * Removes the staging folders that imports into `target` left next to it
+ * when they were killed (or could not remove them): `.<name>.import-<stamp>[-N]`
+ * real directories (never files, symlinks or junctions) whose owner process
+ * has ended, whose owner is this process but no longer uses them, whose owner
+ * record is older than `MAX_IMPORT_STAGING_AGE_MS`, or that have no owner
+ * record and are older than `STALE_IMPORT_STAGING_MS`. A folder whose record
+ * exists but cannot be read now is left for a later sweep, and so is one that
+ * holds a path of `keep` (the source of the running import). Every folder is
+ * judged before any is removed. Resolves the names removed.
+ */
+export async function cleanStaleImportStagings(target, { now = Date.now, keep = [] } = {}) {
+  const resolved = path.resolve(target);
+  const name = path.basename(resolved);
+  if (!name) return [];
+  const parent = path.dirname(resolved);
+  let names;
+  try { names = await readdir(parent); }
+  catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return []; throw error; }
+  const pattern = new RegExp(`^\\.${escapeRegExp(name.normalize("NFC"))}\\.import-\\d{8}T\\d{6}Z(?:-\\d{1,2})?$`, "iu");
+  const kept = (await withRealPaths(keep)).map(foldPath);
+  const parents = [...new Set([parent, await realpath(parent).catch(() => parent)])];
+  const stale = [];
+  for (const entry of names) {
+    if (!pattern.test(entry.normalize("NFC"))) continue;
+    const holdsKept = parents.some((folder) => {
+      const directory = foldPath(path.join(folder, entry));
+      return kept.some((file) => isInside(directory, file));
+    });
+    if (holdsKept) continue;
+    const directory = path.join(parent, entry);
+    const info = await lstat(directory).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    const owner = await readStagingOwner(directory);
+    if (owner === UNREADABLE_OWNER || !stagingIsStale(owner, info, now())) continue;
+    stale.push(entry);
+  }
+  const removed = [];
+  for (const entry of stale) {
+    try {
+      await rm(path.join(parent, entry), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      removed.push(entry);
+    } catch {
+      // Still there (a file held open on Windows): the next sweep tries again.
+    }
+  }
+  return removed;
 }
 
 /**
@@ -163,17 +323,18 @@ const summed = (inventory) => inventory.files.reduce((total, entry) => total + e
  * `{ directory, inventory }`), lifts its generation above the archive the
  * target holds (if any), then puts it in place: a target with content is
  * moved to `<to>.before-import-<stamp>` first, and put back if the final
- * rename fails. The staging folder is always removed.
+ * rename fails. The staging folder is removed at the end; if this process is
+ * killed first, its owner record lets `cleanStaleImportStagings` remove it.
  */
 async function stageAndPlace({ target, state, now, warnings, prepare, onProgress, signal }) {
   const stamp = importTimestamp(now());
   const parent = path.dirname(target);
   await mkdir(parent, { recursive: true });
   // Staged next to the target, on the same volume, so placing it is a rename.
-  const stagingRoot = await freeSibling(path.join(parent, `.${path.basename(target)}.import-${stamp}`));
+  const staging = await createImportStaging(target, stamp);
   let backup = null;
   try {
-    const staged = await prepare(stagingRoot);
+    const staged = await prepare(staging.root);
     let inventory = staged.inventory;
     let archiveGeneration;
     if (state.holdsArchive) {
@@ -207,7 +368,7 @@ async function stageAndPlace({ target, state, now, warnings, prepare, onProgress
     onProgress?.({ phase: "placing", files, doneFiles: files, bytes, doneBytes: bytes });
     return { files, bytes, warnings, to: target, backup, archiveGeneration };
   } finally {
-    await rm(stagingRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});
+    await releaseImportStaging(staging);
   }
 }
 
@@ -240,7 +401,11 @@ function isBackupZip(source, info) {
  * function resolving it, called only when a chosen group has secrets; it is
  * checked before the target is touched), `onProgress({ phase, files,
  * doneFiles, bytes, doneBytes })` with phases `extracting`, `verifying`,
- * `placing`, `signal`, `statfs` (tests).
+ * `placing` (always `verifying` first), `signal`, `statfs` (tests).
+ *
+ * Before the target and the free space are checked, the staging folders a
+ * killed import into `to` left next to it are removed
+ * (`cleanStaleImportStagings`), never one that holds `from`.
  */
 export async function importDataFolder({
   from, to, replace = false, now = () => new Date(),
@@ -255,6 +420,13 @@ export async function importDataFolder({
   }
   if (settings !== "skip" && settings !== "apply") throw new LocalBackupError("invalid_request", { reason: "invalid_settings_mode" });
 
+  // Removing a leftover and validating the source both take a while: report
+  // the phase first, so a caller with an inactivity timeout (the desktop app)
+  // keeps receiving progress lines meanwhile.
+  onProgress?.({ phase: "verifying", files: 0, doneFiles: 0, bytes: 0, doneBytes: 0 });
+  // Before the space check, so the space a leftover held counts.
+  await cleanStaleImportStagings(target, { keep: [source] }).catch(() => {});
+
   const sourceInfo = await lstatOrNull(source);
   if (isBackupZip(source, sourceInfo)) {
     return importBackupZip({ source, target, replace, now, settings, settingsGroups, passphrase, root, env, onProgress, signal, statfs });
@@ -262,10 +434,6 @@ export async function importDataFolder({
   if (settings === "apply") throw new LocalBackupError("invalid_request", { reason: "settings_need_backup" });
   if (sourceInfo?.isDirectory()) await refuseUnpackedBackup(source);
 
-  // Validation hashes every file of the source: report the phase first, so a
-  // caller with an inactivity timeout (the desktop app) keeps receiving
-  // progress lines while it runs.
-  onProgress?.({ phase: "verifying", files: 0, doneFiles: 0, bytes: 0, doneBytes: 0 });
   const validation = await validateImportSource(source);
   const state = await inspectTarget(target, replace);
   const sourceBytes = summed(validation.inventory);
@@ -321,7 +489,6 @@ async function importBackupZip({ source, target, replace, now, settings, setting
       onProgress,
       signal,
       prepare: async (stagingRoot) => {
-        await mkdir(stagingRoot, { mode: 0o700 });
         const directory = path.join(stagingRoot, "data");
         const extracted = await backupImport.extractBackup({ from: source, targetDir: directory, signal, onProgress });
         if (extracted.manifest.backupId !== manifest.backupId || JSON.stringify(extracted.manifest.settings) !== JSON.stringify(manifest.settings)) {
@@ -393,7 +560,10 @@ server that uses <dataDir> first.
 
 Prints {"files","bytes","warnings","to","backup","source","archiveGeneration",
 "settings"} as JSON on stdout. When <dataDir> already held an archive, the
-imported one gets a higher archive generation so open tabs reload it.
+imported one gets a higher archive generation so open tabs reload it. The
+copy is staged in .<name>.import-<timestamp> next to <dataDir>; a staging
+folder left by an interrupted run is removed by the next import-data (or
+server start) once the process that made it has ended.
 Exit codes: 0 imported, 1 failed, 2 usage error, invalid source or wrong
 passphrase (JSON report on stderr), 3 <dataDir> already holds a wardrobe (use
 --replace).

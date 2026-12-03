@@ -2,6 +2,7 @@ import path from "node:path";
 import { archiveMaintenanceStatus, registerArchiveRecovery } from "./archive-coordinator.mjs";
 import { buildArchiveInventory } from "./archive-store.mjs";
 import { readAppVersion } from "./app-version.mjs";
+import { cleanStaleImportStagings } from "./data-import.mjs";
 import { createPrivateFileGuard } from "./google-drive-api.mjs";
 import { captureExport, collectPortableSettings, LOCAL_BACKUP_DIR, streamExport, toLocalBackupError } from "./local-backup-export.mjs";
 import { backupFileName, LocalBackupError, localBackupSafeError, PLACEHOLDER_SHA256 } from "./local-backup-format.mjs";
@@ -401,6 +402,10 @@ export function localBackupApi(options = {}) {
       // The coordinator runs the same recovery by default; registering it
       // keeps it in this root's list like the Drive and R2 plugins.
       registerArchiveRecovery(dataDir, "local-backup", () => recoverLocalBackupImport({ dataDir }));
+      // The staging folder an `import-data` left next to the data folder when
+      // it was killed (the desktop app restarts this server right after its
+      // import timeout). Not awaited: the start never waits for the removal.
+      cleanStaleImportStagings(dataDir).catch(() => {});
       return importManager.init();
     },
     configureServer: install,
