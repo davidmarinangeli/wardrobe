@@ -1,19 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, statfs as fsStatfs } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, statfs as fsStatfs } from "node:fs/promises";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { groupOfKey } from "../shared/portable-settings.mjs";
-import { ArchiveMaintenanceError, archiveMaintenanceStatus, withArchiveMaintenance } from "./archive-coordinator.mjs";
+import { ArchiveMaintenanceError, archiveMaintenanceStatus, processAlive, withArchiveMaintenance } from "./archive-coordinator.mjs";
 import { buildArchiveInventory, validateArchive } from "./archive-store.mjs";
-import { inventoryFingerprint, runArchiveSwap } from "./archive-transaction.mjs";
+import { inventoryFingerprint, runArchiveSwap, syncDirectory } from "./archive-transaction.mjs";
 import { contentFingerprint } from "./cloudflare-r2-layout.mjs";
 import { readRestoreIntent } from "./cloudflare-r2-recovery.mjs";
 import { isSemanticallyEmpty } from "./google-drive-sync.mjs";
 import { toLocalBackupError } from "./local-backup-export.mjs";
 import { LocalBackupError, MANIFEST_ENTRY, MAX_BACKUP_BYTES, PLACEHOLDER_SHA256 } from "./local-backup-format.mjs";
-import { applySettingsToEnvFile, assertImportSpace, backupSettingsGroups, extractBackup, inspectBackup, parseSettingsGroups, readBackupSettings } from "./local-backup-import.mjs";
+import {
+  applySettingsToEnvFile, assertImportSpace, backupSettingsGroups, extractBackup, inspectBackup, inspectStagedBackup, parseSettingsGroups, readBackupSettings,
+} from "./local-backup-import.mjs";
 import {
   LAST_RESULT_FILE, LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND, localBackupImportPaths, readLastImportResult, removeLastImportResult, writeLastImportResult,
 } from "./local-backup-recovery.mjs";
@@ -49,6 +51,13 @@ export { LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND };
  * 4. A swap is never aborted: shutdown stops uploads and extraction only;
  *    `settled()` waits for a running swap. A killed process is recovered by
  *    `recoverLocalBackupImport` (the coordinator's default recovery).
+ *    A verified preview outlives the server: `<importId>/staging.json`
+ *    records the owner pid and, once `ready`, the backup id and the two
+ *    staging fingerprints (never a value, a secret or the token). `stop()`
+ *    releases a recorded `ready` staging instead of deleting it, and the next
+ *    manager adopts it at its first request (the metadata verified again from
+ *    `meta/`, the local archive read again, a new token). A staging not
+ *    confirmed within 24 hours is removed at the next start.
  * 5. After a commit, and after a crash either way, the R2 sync stays paused
  *    (`local_import`): the user picks the copy to keep in its activation
  *    preview. After an error before the swap or an in-process rollback it
@@ -72,12 +81,73 @@ const RETRY_IN_PLACE = Object.freeze([
 /** Fingerprint that never matches: a local archive that could not be read at preview time. */
 const UNREADABLE_LOCAL = "unreadable-local-archive";
 
-/** Imports in flight in this process (staging folders), across managers: Vite restarts create a new one. */
-const inFlight = new Set();
+/** The record of a staging, next to `incoming/` and `meta/`. */
+const STAGING_RECORD = "staging.json";
+const STAGING_RECORD_VERSION = 1;
+const MAX_STAGING_RECORD_BYTES = 16 * 1024;
+/** A staging not confirmed within this time is removed at the next start. */
+const STAGING_KEEP_MS = 24 * 60 * 60_000;
+/** What an adoptable staging may hold: anything else (`rollback/`, `upload.zip`…) means a step was interrupted. */
+const STAGING_ENTRIES = Object.freeze(["incoming", "meta", STAGING_RECORD]);
+const STRAY_RECORD = /^staging\.json\.[0-9a-f-]{36}\.tmp$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+/** File system errors that an antivirus or an indexer can cause for a moment (Windows): retried, never final. */
+const TRANSIENT_FS = new Set(["EBUSY", "EPERM", "EACCES", "EMFILE", "ENFILE", "EAGAIN"]);
+const RECORD_RENAME_ATTEMPTS = 5;
+const RECORD_RENAME_DELAY_MS = 50;
+
+/**
+ * Imports in flight in this process (staging folders), shared by every
+ * manager. It lives on `globalThis` because Vite bundles the config with
+ * these scripts inlined and evaluates them again at every restart: module
+ * state does not outlive a restart, and the new manager's `init()` runs
+ * before the old server is closed.
+ */
+const inFlight = (globalThis[Symbol.for("wardrobe.local-backup.import.in-flight")] ??= new Set());
 
 async function lstatOrNull(file) {
   try { return await lstat(file); }
   catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; }
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** An error (or one of its causes) that a later attempt may not meet. */
+function transientFsError(error) {
+  for (let current = error, depth = 0; current && depth < 4; current = current.cause, depth += 1) {
+    if (TRANSIENT_FS.has(current.code)) return true;
+  }
+  return false;
+}
+
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const hasExactKeys = (value, keys) => isPlainObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+const isoDate = (value) => typeof value === "string" && value.length <= 40 && Number.isFinite(Date.parse(value));
+
+/** `<importId>/staging.json`: `{ version, importId, pid, createdAt, ready: null | { preparedAt, backupId, stagedFingerprint, incomingContent } }`. */
+function validStagingRecord(value, importId) {
+  if (!hasExactKeys(value, ["version", "importId", "pid", "createdAt", "ready"])) return false;
+  if (value.version !== STAGING_RECORD_VERSION || value.importId !== importId || !UUID.test(importId)) return false;
+  if (!Number.isSafeInteger(value.pid) || value.pid < 1 || !isoDate(value.createdAt)) return false;
+  if (value.ready === null) return true;
+  const ready = value.ready;
+  return hasExactKeys(ready, ["preparedAt", "backupId", "stagedFingerprint", "incomingContent"])
+    && isoDate(ready.preparedAt) && typeof ready.backupId === "string" && ready.backupId.length > 0 && ready.backupId.length <= 200
+    && HEX64.test(ready.stagedFingerprint) && HEX64.test(ready.incomingContent);
+}
+
+/** The preview's `backup` and `settingsSummary` from an inspection summary (`inspectBackup` or `inspectStagedBackup`). */
+function previewFields(summary) {
+  return {
+    backup: {
+      backupId: summary.backup.backupId, createdAt: summary.backup.createdAt, appVersion: summary.backup.appVersion, source: summary.backup.source,
+      files: summary.archive.files, bytes: summary.archive.bytes, archiveGeneration: summary.archive.archiveGeneration, aiMode: summary.archive.aiMode,
+    },
+    settingsSummary: summary.settings
+      ? { config: { ...summary.settings.config }, secretNames: [...summary.settings.secretNames], invalid: summary.settings.invalid.map(({ key, reason }) => ({ key, reason })) }
+      : null,
+  };
 }
 
 /** `{ files, bytes }` of an archive from one enumeration with `stat` only. */
@@ -120,7 +190,8 @@ function presentError(error) {
  * - `swapHooks`: `onRename` / `onJournalSave` / `onDurability` passed to
  *   `runArchiveSwap` (crash and shutdown tests);
  * - tests: `now`, `statfs`, `testHooks.beforeMaintenance()` (between the
- *   confirmation and the maintenance), `log`.
+ *   confirmation and the maintenance), `testHooks.beforeAdoptionPreview()`
+ *   (before an adopted staging reads the local archive), `log`.
  */
 export function createLocalBackupImportManager({
   dataDir, sync = {}, root = process.cwd(), env = process.env, onEnvSaved = null, managed = () => false,
@@ -134,6 +205,8 @@ export function createLocalBackupImportManager({
   let current = null;
   let confirming = false;
   let stopping = false;
+  /** The adoption of a staging left by a previous manager, while its quick checks run. */
+  let adopting = null;
 
   const call = async (fn, fallback = null) => {
     try { return typeof fn === "function" ? await fn() : fallback; } catch { return fallback; }
@@ -215,21 +288,134 @@ export function createLocalBackupImportManager({
   const incomingDir = (importId) => path.join(transactionDir(importId), "incoming");
   const metaDir = (importId) => path.join(transactionDir(importId), "meta");
 
-  function begin(importId) {
+  function begin(importId, { createdAt = new Date(now()).toISOString() } = {}) {
     const entry = {
       importId, stage: "uploading", transfer: null, error: null, result: null,
       controller: new AbortController(), promise: null,
       manifest: null, backup: null, settingsSummary: null, stagedFingerprint: null,
       local: null, token: null, preview: null, cancelled: false,
+      // `staging.json`: `persisted` once it describes this staging as written.
+      createdAt, readyRecord: null, persisted: false, adopted: false,
     };
     current = entry;
     inFlight.add(transactionDir(importId));
     return entry;
   }
 
+  const removeTree = (directory) => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+
   async function discard(entry) {
-    await rm(transactionDir(entry.importId), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+    await removeTree(transactionDir(entry.importId));
     inFlight.delete(transactionDir(entry.importId));
+  }
+
+  /** An import of this data folder held by any manager of this process. */
+  const importInFlight = () => [...inFlight].some((directory) => path.dirname(directory) === paths.dir);
+
+  /** Lets go of a staging without deleting it: the next manager may adopt it. */
+  function release(entry) {
+    inFlight.delete(transactionDir(entry.importId));
+    if (current === entry) current = null;
+  }
+
+  /**
+   * Writes `staging.json` (temporary file, fsync, rename retried while an
+   * antivirus holds the file, fsync of the folder). Best effort: false when
+   * it failed, and the staging is then dropped at shutdown as before.
+   */
+  async function writeStagingRecord(importId, { createdAt, ready }) {
+    const file = path.join(transactionDir(importId), STAGING_RECORD);
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    const record = { version: STAGING_RECORD_VERSION, importId, pid: process.pid, createdAt, ready };
+    try {
+      const handle = await open(tmp, "wx", 0o600);
+      try { await handle.writeFile(`${JSON.stringify(record)}\n`); await handle.sync(); } finally { await handle.close(); }
+      for (let attempt = 1; ; attempt += 1) {
+        try { await rename(tmp, file); break; }
+        catch (error) {
+          if (attempt >= RECORD_RENAME_ATTEMPTS || !TRANSIENT_FS.has(error.code)) throw error;
+          await delay(RECORD_RENAME_DELAY_MS);
+        }
+      }
+      await syncDirectory(path.dirname(file));
+      return true;
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {});
+      log(`[local-backup] import preview record failed: ${error?.code || error?.name || "error"}`);
+      return false;
+    }
+  }
+
+  async function persistEntry(entry) {
+    entry.persisted = await writeStagingRecord(entry.importId, { createdAt: entry.createdAt, ready: entry.readyRecord });
+  }
+
+  /** The valid `staging.json` of a staging folder, or null. Throws only a read error. */
+  async function readStagingRecord(directory) {
+    const file = path.join(directory, STAGING_RECORD);
+    const info = await lstatOrNull(file);
+    if (!info || info.isSymbolicLink() || !info.isFile() || info.size < 1 || info.size > MAX_STAGING_RECORD_BYTES) return null;
+    let value;
+    try { value = JSON.parse(await readFile(file, "utf8")); }
+    catch (error) { if (error instanceof SyntaxError || error.code === "ENOENT") return null; throw error; }
+    return validStagingRecord(value, path.basename(directory)) ? value : null;
+  }
+
+  /** True once the record is older than `STAGING_KEEP_MS` (from its preview, or from its creation before one). */
+  function stagingExpired(record) {
+    return now() - Date.parse(record.ready?.preparedAt ?? record.createdAt) > STAGING_KEEP_MS;
+  }
+
+  /**
+   * What may be done with one entry of `.local-backup/import/`:
+   * - `busy`: an import of this process holds it (any manager);
+   * - `foreign`: a live server of another process owns it (until it expires);
+   * - `adoptable`: a verified preview nobody holds, with `strays` (temporary
+   *   record files to remove);
+   * - `stale`: anything else, to remove;
+   * - `unsure`: it could not be read now (kept, judged again later).
+   */
+  async function judgeStaging(name) {
+    const directory = path.join(paths.dir, name);
+    if (inFlight.has(directory)) return { name, directory, kind: "busy" };
+    try {
+      const info = await lstatOrNull(directory);
+      if (!info) return { name, directory, kind: "gone" };
+      if (info.isSymbolicLink() || !info.isDirectory()) return { name, directory, kind: "stale" };
+      const record = await readStagingRecord(directory);
+      if (!record || stagingExpired(record)) return { name, directory, kind: "stale" };
+      if (record.pid !== process.pid && processAlive(record.pid)) return { name, directory, kind: "foreign" };
+      if (!record.ready) return { name, directory, kind: "stale" };
+      const strays = [];
+      for (const child of await readdir(directory, { withFileTypes: true })) {
+        if (STRAY_RECORD.test(child.name)) strays.push(child.name);
+        else if (!STAGING_ENTRIES.includes(child.name)) return { name, directory, kind: "stale" };
+        else if (child.name !== STAGING_RECORD && !child.isDirectory()) return { name, directory, kind: "stale" };
+      }
+      for (const folder of ["incoming", "meta"]) {
+        const child = await lstatOrNull(path.join(directory, folder));
+        if (!child || child.isSymbolicLink() || !child.isDirectory()) return { name, directory, kind: "stale" };
+      }
+      return { name, directory, kind: "adoptable", record, strays };
+    } catch {
+      return { name, directory, kind: "unsure" };
+    }
+  }
+
+  async function scanStagings() {
+    let names;
+    try { names = await readdir(paths.dir); }
+    catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return []; throw error; }
+    const out = [];
+    for (const name of names) {
+      if (name === LAST_RESULT_FILE) continue;
+      out.push(await judgeStaging(name));
+    }
+    return out;
+  }
+
+  async function removeStrays(staging) {
+    for (const name of staging.strays) await rm(path.join(staging.directory, name), { force: true }).catch(() => {});
   }
 
   /** `backup.json` and the settings halves, verified, kept after the zip is deleted. */
@@ -304,7 +490,10 @@ export function createLocalBackupImportManager({
 
   /** A new preview and token for a verified staging (stage `ready`). */
   async function refreshPreview(entry) {
-    const local = await readLocal();
+    applyPreview(entry, await readLocal());
+  }
+
+  function applyPreview(entry, local) {
     entry.local = local;
     entry.token = {
       value: randomUUID(), expiresAt: now() + TOKEN_TTL_MS,
@@ -340,15 +529,16 @@ export function createLocalBackupImportManager({
       // Only now: metadata and settings are safe in meta/.
       await rm(zipFile, { force: true });
       entry.manifest = extracted.manifest;
-      entry.backup = {
-        backupId: summary.backup.backupId, createdAt: summary.backup.createdAt, appVersion: summary.backup.appVersion, source: summary.backup.source,
-        files: summary.archive.files, bytes: summary.archive.bytes, archiveGeneration: summary.archive.archiveGeneration, aiMode: summary.archive.aiMode,
-      };
-      entry.settingsSummary = summary.settings
-        ? { config: { ...summary.settings.config }, secretNames: [...summary.settings.secretNames], invalid: summary.settings.invalid.map(({ key, reason }) => ({ key, reason })) }
-        : null;
+      Object.assign(entry, previewFields(summary));
       entry.stagedFingerprint = inventoryFingerprint(extracted.inventory);
       entry.incomingContent = contentFingerprint(extracted.inventory);
+      if (signal.aborted) throw new LocalBackupError("cancelled");
+      // The record lets the next manager adopt this preview after a restart.
+      entry.readyRecord = {
+        preparedAt: new Date(now()).toISOString(), backupId: entry.backup.backupId,
+        stagedFingerprint: entry.stagedFingerprint, incomingContent: entry.incomingContent,
+      };
+      await persistEntry(entry);
       if (signal.aborted) throw new LocalBackupError("cancelled");
       await refreshPreview(entry);
     } catch (error) {
@@ -380,8 +570,11 @@ export function createLocalBackupImportManager({
     if (managed()) throw new LocalBackupError("managed_by_desktop");
     if (stopping) throw new LocalBackupError("cancelled");
     if (!Number.isSafeInteger(contentLength) || contentLength < 1 || contentLength > MAX_BACKUP_BYTES) throw new LocalBackupError("invalid_request", { reason: "content_length_required" });
+    // A preview kept from before a restart is the import in progress.
+    await ensureAdopted();
+    if (stopping) throw new LocalBackupError("cancelled");
     if (confirming || (current && (ACTIVE_STAGES.includes(current.stage) || current.stage === "ready"))) throw new LocalBackupError("import_running");
-    if ([...inFlight].some((directory) => path.dirname(directory) === paths.dir)) throw new LocalBackupError("import_running");
+    if (importInFlight()) throw new LocalBackupError("import_running");
     if (await journalExists()) throw new LocalBackupError("recovery_required");
     // The zip and its extraction live side by side until the zip is deleted.
     await assertImportSpace({ directory: paths.dir, bytes: 2 * contentLength, statfs });
@@ -395,6 +588,7 @@ export function createLocalBackupImportManager({
     entry.promise = new Promise((resolve) => { finish = resolve; });
     try {
       await mkdir(directory, { mode: 0o700 });
+      await persistEntry(entry);
       let received = 0;
       const counter = new Transform({
         transform(chunk, _encoding, callback) {
@@ -431,8 +625,11 @@ export function createLocalBackupImportManager({
    * → `{ status: "running", importId }` (the HTTP route answers 202).
    */
   async function confirm({ importId, actionToken, replaceConfirmed = false, settings = null } = {}) {
+    await ensureAdopted();
     const entry = current;
     if (!entry || entry.importId !== importId) throw new LocalBackupError("sync_conflict");
+    // An adopted preview gets a new token: one from before the restart never matches.
+    if (entry.adopted && entry.stage === "verifying") throw new LocalBackupError("sync_conflict");
     if (confirming || ACTIVE_STAGES.includes(entry.stage)) throw new LocalBackupError("import_running");
     if (entry.stage !== "ready") throw new LocalBackupError("sync_conflict");
     // A cancel or a shutdown that already started is deleting this staging.
@@ -574,13 +771,21 @@ export function createLocalBackupImportManager({
         return null;
       }
       if (paused) await call(() => r2.restoreAfterLocalImport(previousMode));
-      if (RETRY_IN_PLACE.includes(safe.code) && await lstatOrNull(incomingDir(entry.importId)) && !stopping) {
-        // Nothing moved: the verified staging stays, with a new preview.
-        try {
-          await refreshPreview(entry);
-          entry.error = presentError(safe);
+      if (RETRY_IN_PLACE.includes(safe.code) && await lstatOrNull(incomingDir(entry.importId))) {
+        // Nothing moved and `incoming/` was not transformed: during a shutdown
+        // the recorded staging is left to the next manager.
+        if (stopping && entry.persisted) {
+          release(entry);
           return null;
-        } catch { /* fall through to failed */ }
+        }
+        // Otherwise the verified staging stays, with a new preview.
+        if (!stopping) {
+          try {
+            await refreshPreview(entry);
+            entry.error = presentError(safe);
+            return null;
+          } catch { /* fall through to failed */ }
+        }
       }
       await discard(entry);
       entry.stage = "failed";
@@ -599,6 +804,80 @@ export function createLocalBackupImportManager({
     }
   }
 
+  // ------------------------------------------------------------ adoption
+
+  /**
+   * Adopts a verified preview left by a previous manager (a Vite restart, a
+   * restart of the standalone server, a crash), if this manager holds no
+   * import. Called by every request, lazily: under Vite the first request
+   * reaches the new server only after the old one was closed, so the old
+   * manager has released its staging by then. Never throws.
+   */
+  function ensureAdopted() {
+    if (current || stopping || managed()) return Promise.resolve();
+    adopting ??= adoptStaging().catch(() => {}).finally(() => { adopting = null; });
+    return adopting;
+  }
+
+  /**
+   * The quick part, awaited by the caller: the record, `meta/` verified
+   * against its manifest, `ai-mode.json` against the manifest's inventory.
+   * The entry then shows `verifying` while `finishAdoption` reads the local
+   * archive (full hashes, possibly long) for the new preview and token.
+   * `incoming/` is not hashed here: the confirmation hashes it against the
+   * recorded fingerprint before anything moves.
+   */
+  async function adoptStaging() {
+    if (importInFlight() || await journalExists()) return;
+    const candidates = (await scanStagings()).filter((staging) => staging.kind === "adoptable");
+    if (!candidates.length) return;
+    candidates.sort((a, b) => Date.parse(b.record.ready.preparedAt) - Date.parse(a.record.ready.preparedAt));
+    const [chosen, ...older] = candidates;
+    // One import at a time: only the newest preview is kept.
+    for (const staging of older) await removeTree(staging.directory);
+    const { name: importId, record } = chosen;
+    let inspected;
+    try {
+      await removeStrays(chosen);
+      inspected = await inspectStagedBackup({ metaDir: metaDir(importId), incomingDir: incomingDir(importId) });
+      if (inspected.manifest.backupId !== record.ready.backupId) throw new LocalBackupError("backup_invalid", { errors: ["The kept preview does not match its backup"] });
+    } catch (error) {
+      // A file held for a moment is judged again at the next request; anything else is final.
+      if (!transientFsError(error)) await removeTree(chosen.directory);
+      return;
+    }
+    if (current || stopping || managed() || importInFlight()) return;
+    // This process owns it from now on (the dates stay: the expiry counts from the first preview).
+    if (record.pid !== process.pid) await writeStagingRecord(importId, { createdAt: record.createdAt, ready: record.ready });
+    if (current || stopping || managed() || importInFlight()) return;
+    const entry = begin(importId, { createdAt: record.createdAt });
+    entry.stage = "verifying";
+    entry.adopted = true;
+    entry.persisted = true;
+    entry.readyRecord = record.ready;
+    entry.manifest = inspected.manifest;
+    Object.assign(entry, previewFields(inspected.summary));
+    entry.stagedFingerprint = record.ready.stagedFingerprint;
+    entry.incomingContent = record.ready.incomingContent;
+    entry.promise = finishAdoption(entry);
+  }
+
+  /**
+   * Reads the local archive for the adopted preview. Read-only: a run that
+   * lost its entry (released by `stop()`, deleted by `cancel()`) changes
+   * nothing.
+   */
+  async function finishAdoption(entry) {
+    try {
+      await testHooks.beforeAdoptionPreview?.();
+      const local = await readLocal();
+      if (current !== entry || stopping || entry.cancelled) return;
+      applyPreview(entry, local);
+    } catch {
+      if (current === entry) release(entry);
+    }
+  }
+
   // ------------------------------------------------------------ cancel and status
 
   /**
@@ -607,6 +886,7 @@ export function createLocalBackupImportManager({
    * (and `last-result.json`).
    */
   async function cancel({ importId } = {}) {
+    await ensureAdopted();
     const entry = current;
     if (!entry) {
       if (await journalExists()) throw new LocalBackupError("recovery_required");
@@ -616,6 +896,13 @@ export function createLocalBackupImportManager({
     if (importId !== undefined && importId !== null && importId !== entry.importId) throw new LocalBackupError("sync_conflict");
     if (confirming || ["swapping", "applying_settings"].includes(entry.stage)) throw new LocalBackupError("import_running");
     if (entry.stage === "recovery_required") throw new LocalBackupError("recovery_required");
+    if (entry.adopted && entry.stage === "verifying") {
+      // Its only work is a read of the local archive: deleted at once, not after it.
+      entry.cancelled = true;
+      current = null;
+      await discard(entry);
+      return { status: "cancelled" };
+    }
     if (!CANCELLABLE_STAGES.includes(entry.stage)) {
       current = null;
       if (entry.stage === "complete") await removeLastImportResult(archiveRoot).catch(() => {});
@@ -665,6 +952,7 @@ export function createLocalBackupImportManager({
    * the last outcome (`last-result.json`), if any.
    */
   async function status() {
+    await ensureAdopted();
     if (current) return present(current);
     if (await journalExists().catch(() => true)) {
       return { stage: "recovery_required", importId: null, transfer: null, preview: null, result: null, error: presentError(new LocalBackupError("recovery_required")) };
@@ -676,17 +964,21 @@ export function createLocalBackupImportManager({
 
   return Object.freeze({
     dataDir: archiveRoot,
-    /** Startup: removes stagings without a journal (an interrupted upload is not resumed). */
+    /**
+     * Startup, without a journal (a journal is the recovery's): keeps a
+     * verified preview that the first request adopts (not in the desktop
+     * app, which never adopts one), skips the stagings an import of this
+     * process or a live server of another process holds, and removes the
+     * rest: interrupted uploads and extractions (never resumed), swaps that
+     * started, stagings without a valid record and previews older than 24
+     * hours.
+     */
     async init() {
       try {
         if (await journalExists()) return;
-        let names = [];
-        try { names = await readdir(paths.dir); } catch { return; }
-        for (const name of names) {
-          if (name === LAST_RESULT_FILE) continue;
-          const full = path.join(paths.dir, name);
-          if (inFlight.has(full)) continue;
-          await rm(full, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+        for (const staging of await scanStagings()) {
+          if (staging.kind === "adoptable" && !managed()) await removeStrays(staging);
+          else if (staging.kind === "adoptable" || staging.kind === "stale") await removeTree(staging.directory);
         }
       } catch { /* best effort */ }
     },
@@ -701,18 +993,23 @@ export function createLocalBackupImportManager({
     /** Resolves once the running step (upload, extraction or swap) has finished. */
     settled,
     /**
-     * Server close: stops the transfers, waits for a running swap, then drops
-     * a staging nobody can confirm any more (the next manager does not know it).
+     * Server close: stops the transfers, waits for a running swap, then lets
+     * go of its import. A recorded preview (`ready`, or an adoption still
+     * reading the local archive, which is not waited for) stays on disk for
+     * the next manager; a failed one, or a preview without a record, is
+     * deleted; any other stage (`recovery_required`, `complete`) leaves its
+     * files as they are. Afterwards no folder of this manager is in flight.
      */
     async stop() {
       stopping = true;
+      if (current?.adopted && current.stage === "verifying") release(current);
       if (current && ["uploading", "extracting", "verifying"].includes(current.stage)) current.controller.abort();
+      await adopting;
       await settled();
       const entry = current;
-      if (entry && ["ready", "failed"].includes(entry.stage)) {
-        await discard(entry);
-        if (current === entry) current = null;
-      }
+      if (!entry) return;
+      if (entry.stage === "failed" || (entry.stage === "ready" && !entry.persisted)) await discard(entry);
+      release(entry);
     },
   });
 }

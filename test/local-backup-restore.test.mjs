@@ -124,9 +124,15 @@ test("over a real server: upload, preview, confirmation and an archive replaced 
   assert.equal(preview.settings, null);
   assert.deepEqual(preview.blockers, []);
   assert.ok(preview.expiresInMs > 9 * 60_000);
-  // The zip is gone once extracted; metadata and incoming files stay.
+  // The zip is gone once extracted; metadata, incoming files and the record stay.
   const staging = path.join(dataDir, ".local-backup", "import", uploaded.json.importId);
-  assert.deepEqual((await readdir(staging)).sort(), ["incoming", "meta"]);
+  assert.deepEqual((await readdir(staging)).sort(), ["incoming", "meta", "staging.json"]);
+  const record = JSON.parse(await readFile(path.join(staging, "staging.json"), "utf8"));
+  assert.deepEqual(Object.keys(record).sort(), ["createdAt", "importId", "pid", "ready", "version"]);
+  assert.equal(record.importId, uploaded.json.importId);
+  assert.equal(record.pid, process.pid);
+  assert.equal(record.ready.backupId, preview.backup.backupId);
+  assert.equal(JSON.stringify(record).includes(preview.actionToken), false, "the token is never written");
 
   // A populated archive needs the explicit "replace everything".
   const unconfirmed = await request(server, "/api/local-backup/import/confirm", { method: "POST", body: { importId: uploaded.json.importId, actionToken: preview.actionToken } });
@@ -420,7 +426,13 @@ test("a confirmation racing a cancel or a shutdown never starts the import job",
     await manager.settled();
     assert.equal(jobs, 0, race);
     assert.deepEqual(await buildArchiveInventory(dataDir), before, race);
-    assert.deepEqual(await importFolder(dataDir), [], race);
+    // A cancel deletes the staging; a shutdown keeps the verified preview for the next start.
+    if (race === "cancel-first") assert.deepEqual(await importFolder(dataDir), [], race);
+    else {
+      assert.deepEqual(await importFolder(dataDir), [ready.importId], race);
+      const record = JSON.parse(await readFile(path.join(dataDir, ".local-backup", "import", ready.importId, "staging.json"), "utf8"));
+      assert.equal(record.ready.backupId, ready.preview.backup.backupId, race);
+    }
   }
 });
 
@@ -446,7 +458,12 @@ test("shutdown: close() during an upload drops the staging; during the swap it w
   req.on("error", () => {});
   req.on("response", (res) => res.resume());
   req.write(bytes.subarray(0, 1024));
-  const uploading = await waitHttpStage(server, ["uploading"]);
+  // The staging record is written before the body is read: wait for the first bytes.
+  let uploading = await waitHttpStage(server, ["uploading"]);
+  for (const waitStarted = Date.now(); uploading.transfer.doneBytes === 0 && Date.now() - waitStarted < 10_000;) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    uploading = await waitHttpStage(server, ["uploading"]);
+  }
   assert.ok(uploading.transfer.doneBytes > 0);
   const started = Date.now();
   await server.close();

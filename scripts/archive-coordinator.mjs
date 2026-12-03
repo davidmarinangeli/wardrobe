@@ -68,7 +68,8 @@ async function ensureControlDirectory(dataDir) {
   return paths;
 }
 
-function processAlive(pid) {
+/** True while `pid` runs; a process of another user (`EPERM`) counts as running. */
+export function processAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; }
   catch (error) { return error.code === "EPERM"; }

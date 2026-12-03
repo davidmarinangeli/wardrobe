@@ -206,39 +206,49 @@ function backupSummary(manifest) {
   };
 }
 
-/** Inspection plus, when `wantValues`, the decrypted values (secrets required). */
+/**
+ * The manifest, the inspection summary and, when `wantValues`, the decrypted
+ * values (secrets required) of an open source. `aiSource` reads
+ * `data/ai-mode.json` (the source itself for a zip).
+ */
+async function summarizeSource(source, { passphrase, wantValues, aiSource = source }) {
+  const manifest = await loadManifest(source);
+  if (source.zip) verifyZipEntries(source.zip, manifest);
+  const aiMode = await readAiMode(aiSource, manifest);
+  let settings = null;
+  let values = { config: {}, secrets: {} };
+  if (manifest.settings) {
+    const { config, invalid: problems } = await loadConfig(source, manifest);
+    let state = "not_needed";
+    let secrets = {};
+    if (manifest.settings.secrets) {
+      try {
+        secrets = await loadSecrets(source, manifest, passphrase);
+        state = "valid";
+      } catch (error) {
+        if (!wantValues && isLocalBackupError(error, "passphrase_required")) state = "required";
+        else throw error;
+      }
+    }
+    settings = { config, secretNames: [...(manifest.settings.secrets?.names ?? [])], passphrase: state, invalid: problems };
+    values = { config, secrets };
+  }
+  return {
+    manifest,
+    summary: {
+      backup: backupSummary(manifest),
+      archive: { files: manifest.archive.files, bytes: manifest.archive.bytes, archiveGeneration: manifest.archive.archiveGeneration, aiMode },
+      settings,
+    },
+    values,
+  };
+}
+
+/** Inspection of a backup zip plus, when `wantValues`, the decrypted values (secrets required). */
 async function inspectSource({ from, passphrase, wantValues }) {
   const source = await openBackupSource(from, { allowFolder: false });
   try {
-    const manifest = await loadManifest(source);
-    verifyZipEntries(source.zip, manifest);
-    const aiMode = await readAiMode(source, manifest);
-    let settings = null;
-    let values = { config: {}, secrets: {} };
-    if (manifest.settings) {
-      const { config, invalid: problems } = await loadConfig(source, manifest);
-      let state = "not_needed";
-      let secrets = {};
-      if (manifest.settings.secrets) {
-        try {
-          secrets = await loadSecrets(source, manifest, passphrase);
-          state = "valid";
-        } catch (error) {
-          if (!wantValues && isLocalBackupError(error, "passphrase_required")) state = "required";
-          else throw error;
-        }
-      }
-      settings = { config, secretNames: [...(manifest.settings.secrets?.names ?? [])], passphrase: state, invalid: problems };
-      values = { config, secrets };
-    }
-    return {
-      summary: {
-        backup: backupSummary(manifest),
-        archive: { files: manifest.archive.files, bytes: manifest.archive.bytes, archiveGeneration: manifest.archive.archiveGeneration, aiMode },
-        settings,
-      },
-      values,
-    };
+    return await summarizeSource(source, { passphrase, wantValues });
   } finally {
     await source.close();
   }
@@ -259,6 +269,35 @@ export async function inspectBackup({ from, passphrase = null } = {}) {
   try {
     return (await inspectSource({ from, passphrase, wantValues: false })).summary;
   } catch (error) { throw toImportError(error); }
+}
+
+/**
+ * The same summary as `inspectBackup`, plus the manifest, for a backup the
+ * web import already extracted: `metaDir` holds `backup.json` and the
+ * `settings/*` entries, `incomingDir` the archive (only `ai-mode.json` is
+ * read from it). Every file read is checked against the manifest (size and
+ * SHA-256); nothing is decrypted. Resolves `{ manifest, summary }`.
+ */
+export async function inspectStagedBackup({ metaDir, incomingDir } = {}) {
+  let source = null;
+  try {
+    if (typeof incomingDir !== "string" || !incomingDir) throw new LocalBackupError("invalid_request", { reason: "missing_from" });
+    source = await openBackupSource(metaDir);
+    if (source.kind !== "folder") throw new LocalBackupError("invalid_request", { reason: "source_invalid" });
+    const archiveRoot = path.resolve(incomingDir);
+    const archive = {
+      read: (name, maxBytes) => {
+        if (!name.startsWith(DATA_PREFIX)) throw invalid([`missing entry: ${label(name)}`]);
+        return readFolderEntry(archiveRoot, name.slice(DATA_PREFIX.length), maxBytes);
+      },
+    };
+    const { manifest, summary } = await summarizeSource(source, { passphrase: null, wantValues: false, aiSource: archive });
+    return { manifest, summary };
+  } catch (error) {
+    throw toImportError(error);
+  } finally {
+    await source?.close().catch(() => {});
+  }
 }
 
 /**

@@ -9,7 +9,6 @@ Quando un limite viene risolto, toglilo da questo file nello stesso commit.
 | 1 | Un `import-data` ucciso lascia la cartella di staging | CLI, desktop | Spazio su disco occupato |
 | 2 | Dopo `recovery_required` l'import web resta bloccato fino al riavvio | Web | Serve riavviare il server; manca una procedura manuale se il recovery non riesce |
 | 3 | L'import web non conserva i dati precedenti | Web | Nessun ritorno indietro dopo il commit |
-| 4 | Un riavvio di Vite scarta l'anteprima di import aperta | Web, solo `npm run dev` | Il file va ricaricato |
 | 5 | Il confronto dei nomi senza maiuscole è approssimato | Formato, zip | Casi limite con nomi non ASCII |
 | 6 | Il controllo "sync Google Drive attiva" vale "spenta" se lo stato non si legge | Web | Un import può partire con Drive attivo |
 
@@ -33,12 +32,6 @@ Se lo swap dell'import web fallisce e il ritorno all'archivio precedente non pu�
 Da riga di comando e dall'app desktop la cartella precedente resta come `<data>.before-import-<timestamp>`. L'import web usa invece una copia di rollback interna, che serve solo fino al commit e poi viene eliminata: dopo il commit l'archivio sostituito non è più recuperabile. La guida d'uso lo dichiara e consiglia di esportare un backup prima.
 
 - **Possibile gestione**: conservare la copia di rollback come `before-import-<timestamp>` finché l'utente non la elimina (costa lo spazio dell'archivio precedente), oppure proporre nella scheda un export automatico prima della conferma.
-
-## 4. Un riavvio di Vite scarta l'anteprima di import
-
-Lo staging verificato e il token di conferma appartengono al manager del processo. Alla chiusura del server uno staging fermo all'anteprima viene eliminato (`stop()`), e un nuovo manager all'avvio rimuove gli staging senza journal (`init()`). Sotto `npm run dev`, Vite si riavvia quando cambiano `.env` o la configurazione: se succede con un'anteprima aperta, il backup va caricato di nuovo. Con `npm run start` succede solo riavviando il server a mano.
-
-- **Possibile gestione**: scrivere su disco i dati dell'anteprima (manifest verificato e impronta dello staging) e riadottare lo staging all'avvio, emettendo un nuovo token.
 
 ## 5. Confronto dei nomi senza maiuscole approssimato
 
