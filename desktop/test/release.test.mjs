@@ -284,13 +284,14 @@ test("the smoke test finds the sidecar inside a built app", () => {
 });
 
 test("release.yml builds both targets from v* tags into a draft with updater artifacts", () => {
-  const workflow = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
+  // A Windows checkout may hold the file with CRLF line endings (core.autocrlf).
+  const workflow = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8").replace(/\r\n/g, "\n");
   for (const expected of [
     /tags:\s*\n\s*- "v\*"/,
     /contents: write/,
     /release\.mjs check --tag "\$TAG"\n\s*env:\n\s*TAG: \$\{\{ github\.ref_name \}\}/,
     /run: npm run check/,
-    /os: macos-14\s*\n\s*target: aarch64-apple-darwin\s*\n\s*tauri_args: --target aarch64-apple-darwin/,
+    /os: macos-latest\s*\n\s*target: aarch64-apple-darwin\s*\n\s*tauri_args: --target aarch64-apple-darwin/,
     /os: windows-latest\s*\n\s*target: x86_64-pc-windows-msvc/,
     /node-version-file: desktop\/node-version\.txt/,
     /node desktop\/scripts\/prepare\.mjs --target \$\{\{ matrix\.target \}\}/,
