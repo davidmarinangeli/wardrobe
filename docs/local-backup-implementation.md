@@ -1,6 +1,6 @@
 # Backup locale — piano di implementazione di export e import
 
-Piano scritto il 2026-12-02 a partire dal branch `cloudflare-integration` (HEAD `1fa5516`), dopo una revisione avversariale (vedi [Esito della revisione](#esito-della-revisione-avversariale)). È un piano: nessun codice è stato scritto per questo documento. Il lavoro avviene sul branch `feat/local-backup`.
+Piano scritto il 2026-12-02 a partire dal branch `cloudflare-integration` (HEAD `1fa5516`), dopo una revisione avversariale (vedi [Esito della revisione](#esito-della-revisione-avversariale)). È un piano: nessun codice è stato scritto per questo documento. Il lavoro avviene sul branch `feat/local-backup`. I limiti rimasti dopo l'implementazione sono in [local-backup-known-limits.md](local-backup-known-limits.md).
 
 Codice studiato: `scripts/archive-store.mjs`, `archive-transaction.mjs`, `archive-coordinator.mjs`, `archive-restore.mjs`, `data-import.mjs`, `cloudflare-r2-archive.mjs`, `cloudflare-r2-archive-api.mjs`, `cloudflare-r2-export.mjs`, `cloudflare-r2-recovery.mjs`, `cloudflare-r2-sync.mjs`, `google-drive-sync.mjs`, `env-file.mjs`, `setup-api.mjs`, `server.mjs`, `api-plugins.mjs`, `same-origin.mjs`, `google-drive-private-path.mjs`, `shared/portable-assets.mjs`, `src/settings-modal.jsx`, `src/browser-state.js`, `desktop/src-tauri/src/{lib,sidecar,commands,secrets,config,storage}.rs`, `desktop/src/sections/StorageSection.jsx`, `vite.config.mjs`.
 
