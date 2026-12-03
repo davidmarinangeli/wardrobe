@@ -11,6 +11,7 @@ import {
   DESKTOP_DIR, ESBUILD_EXTERNALS, NATIVE_PACKAGES, REPO_ROOT, TARGETS, hostTarget, nativeDependencyVersions, nodeArchive,
   nodeBinaryPath, parseShasums, pruneNativeModules, readAppVersion, readNodeVersion, serverPackageJson, targetFromArgv, targetInfo,
 } from "../scripts/common.mjs";
+import { MSVC_REDIST_ENV, bundleMsvcRuntime, findMsvcRedist, isMsvcRuntimeDll, missingMsvcRuntime, peImports } from "../scripts/msvc-runtime.mjs";
 import { isStrippedEnvKey, sidecarEnv } from "../scripts/smoke-sidecar.mjs";
 
 test("the smoke test strips inherited configuration like the shell", () => {
@@ -98,6 +99,105 @@ test("pruning keeps only the target's onnxruntime binaries", async () => {
     await mkdir(path.join(napi, "darwin", "arm64"), { recursive: true });
     await pruneNativeModules(dir, "aarch64-apple-darwin");
     assert.deepEqual(await readdir(napi), ["darwin"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A minimal PE32+ image with one section holding an import table for `dlls`
+ * (names only: the loader would not run it, the import reader does not care).
+ */
+function fakePe(dlls) {
+  const sectionRva = 0x1000;
+  const rawOffset = 0x200;
+  const descriptors = (dlls.length + 1) * 20;
+  let cursor = descriptors;
+  const nameOffsets = dlls.map((name) => { const at = cursor; cursor += name.length + 1; return at; });
+  const section = Buffer.alloc(cursor);
+  dlls.forEach((name, index) => {
+    section.writeUInt32LE(sectionRva + nameOffsets[index], index * 20 + 12);
+    section.write(name, nameOffsets[index], "latin1");
+  });
+  const header = Buffer.alloc(rawOffset);
+  header.writeUInt16LE(0x5a4d, 0);
+  header.writeUInt32LE(0x80, 0x3c);
+  header.writeUInt32LE(0x00004550, 0x80);
+  header.writeUInt16LE(1, 0x80 + 6); // one section
+  header.writeUInt16LE(240, 0x80 + 20); // optional header size
+  const optional = 0x80 + 24;
+  header.writeUInt16LE(0x20b, optional);
+  header.writeUInt32LE(16, optional + 108); // data directories
+  header.writeUInt32LE(sectionRva, optional + 112 + 8); // import table
+  header.writeUInt32LE(descriptors, optional + 112 + 12);
+  const sectionHeader = optional + 240;
+  header.write(".idata", sectionHeader, "latin1");
+  header.writeUInt32LE(section.length, sectionHeader + 8);
+  header.writeUInt32LE(sectionRva, sectionHeader + 12);
+  header.writeUInt32LE(section.length, sectionHeader + 16);
+  header.writeUInt32LE(rawOffset, sectionHeader + 20);
+  return Buffer.concat([header, section]);
+}
+
+test("the import table of the running node.exe is read", { skip: process.platform === "win32" ? false : "node is not a PE image here" }, async () => {
+  const { readFile } = await import("node:fs/promises");
+  const imports = peImports(await readFile(process.execPath)).map((name) => name.toLowerCase());
+  assert.ok(imports.includes("kernel32.dll"), imports.join(" "));
+});
+
+test("the import reader and the runtime DLL rule", () => {
+  assert.deepEqual(peImports(fakePe(["KERNEL32.dll", "MSVCP140.dll", "VCRUNTIME140_1.dll"])), ["KERNEL32.dll", "MSVCP140.dll", "VCRUNTIME140_1.dll"]);
+  assert.deepEqual(peImports(fakePe([])), []);
+  assert.throws(() => peImports(Buffer.from("not an image")), /Not a PE image/);
+  assert.throws(() => peImports(Buffer.alloc(0x100)), /Not a PE image/);
+  for (const name of ["MSVCP140.dll", "msvcp140_1.dll", "VCRUNTIME140.dll", "vcruntime140_1.dll", "msvcp140_atomic_wait.dll", "concrt140.dll", "vccorlib140.dll"]) {
+    assert.equal(isMsvcRuntimeDll(name), true, name);
+  }
+  // The UCRT and Windows' own DLLs are inbox; they are never copied.
+  for (const name of ["api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll", "KERNEL32.dll", "msvcrt.dll", "onnxruntime.dll", "msvcp140.dll.bak"]) {
+    assert.equal(isMsvcRuntimeDll(name), false, name);
+  }
+});
+
+test("the Visual C++ runtime is copied next to the modules that import it, following its own imports", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wardrobe-msvc-"));
+  try {
+    const nodeModules = path.join(dir, "node_modules");
+    const onnx = path.join(nodeModules, "onnxruntime-node", "bin", "napi-v6", "win32", "x64");
+    const sharp = path.join(nodeModules, "@img", "sharp-win32-x64", "lib");
+    await mkdir(onnx, { recursive: true });
+    await mkdir(sharp, { recursive: true });
+    await writeFile(path.join(onnx, "onnxruntime_binding.node"), fakePe(["onnxruntime.dll", "KERNEL32.dll", "MSVCP140.dll"]));
+    await writeFile(path.join(onnx, "onnxruntime.dll"), fakePe(["KERNEL32.dll", "MSVCP140.dll", "MSVCP140_1.dll"]));
+    await writeFile(path.join(sharp, "sharp-win32-x64.node"), fakePe(["KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll"]));
+    await writeFile(path.join(nodeModules, "onnxruntime-node", "package.json"), "{}");
+    const redistDir = path.join(dir, "redist");
+    await mkdir(redistDir);
+    // Mixed case, as on disk; msvcp140 imports vcruntime140, which was not asked for at first.
+    await writeFile(path.join(redistDir, "msvcp140.dll"), fakePe(["VCRUNTIME140.dll", "api-ms-win-crt-heap-l1-1-0.dll"]));
+    await writeFile(path.join(redistDir, "msvcp140_1.dll"), fakePe(["MSVCP140.dll"]));
+    await writeFile(path.join(redistDir, "VCRuntime140.dll"), fakePe(["KERNEL32.dll"]));
+    await writeFile(path.join(redistDir, "concrt140.dll"), fakePe(["KERNEL32.dll"]));
+
+    const before = await missingMsvcRuntime(nodeModules);
+    assert.deepEqual(before, [{ dir: onnx, dlls: ["msvcp140.dll", "msvcp140_1.dll"] }]);
+    await assert.rejects(bundleMsvcRuntime({ nodeModules, redist: null }), new RegExp(`msvcp140\.dll, msvcp140_1\.dll.*${MSVC_REDIST_ENV}`, "s"));
+
+    const redist = await findMsvcRedist({ env: { [MSVC_REDIST_ENV]: redistDir } });
+    assert.deepEqual(redist, { dir: redistDir, version: "override" });
+    const result = await bundleMsvcRuntime({ nodeModules, redist });
+    const prefix = "onnxruntime-node/bin/napi-v6/win32/x64/";
+    assert.deepEqual(result.files, ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll"].map((name) => prefix + name));
+    assert.equal(result.version, "override");
+    assert.deepEqual((await readdir(onnx)).sort(), ["msvcp140.dll", "msvcp140_1.dll", "onnxruntime.dll", "onnxruntime_binding.node", "vcruntime140.dll"]);
+    assert.deepEqual(await readdir(sharp), ["sharp-win32-x64.node"], "a module that needs only the UCRT gets nothing");
+    assert.deepEqual(await missingMsvcRuntime(nodeModules), []);
+    assert.equal(await bundleMsvcRuntime({ nodeModules, redist }), null, "nothing left to copy");
+
+    // A runtime DLL the redistributable folder does not have stops the build.
+    await writeFile(path.join(sharp, "sharp-win32-x64.node"), fakePe(["vccorlib140.dll"]));
+    await assert.rejects(bundleMsvcRuntime({ nodeModules, redist }), /vccorlib140\.dll is needed/);
+    assert.equal(await findMsvcRedist({ env: {} }), null, "no Visual Studio in an empty environment");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

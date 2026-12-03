@@ -69,6 +69,14 @@ ships without its server.
    `npm install --omit=dev --ignore-scripts --os=<os> --cpu=<cpu>` there, then removes
    the other platforms' `onnxruntime-node/bin/napi-v6/*` folders, `onnxruntime-web`
    (only the browser build of transformers uses it) and `node_modules/.bin`.
+   For Windows it then copies the Visual C++ runtime DLLs that the native
+   modules import (`msvcp140.dll`, `vcruntime140.dll` and the like, read from
+   their import tables by `scripts/msvc-runtime.mjs`) next to them, so
+   background removal works on a PC without the Visual C++ Redistributable.
+   They come from the newest `VC\Redist\MSVC\<version>\x64\Microsoft.VC*.CRT`
+   of the Visual Studio or Build Tools on the build machine
+   (`WARDROBE_DESKTOP_MSVC_REDIST=<folder>` overrides the lookup); a Windows
+   build without one fails here, and `npm run smoke` fails when a DLL is missing.
 4. `scripts/fetch-node.mjs`: downloads the Node version in `node-version.txt` from
    nodejs.org, verifies it against `SHASUMS256.txt`, and extracts it to
    `src-tauri/binaries/node-<triple>[.exe]` (archives are cached in `desktop/.cache/`).

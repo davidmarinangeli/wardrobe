@@ -5,6 +5,7 @@
  *   1. `npm run build` at the repo root, then ../dist → src-tauri/resources/web
  *   2. bundle-server.mjs  → src-tauri/resources/server/server.cjs
  *   3. install-native.mjs → src-tauri/resources/server/node_modules
+ *      (on Windows with the Visual C++ runtime next to the modules that need it)
  *   4. fetch-node.mjs     → src-tauri/binaries/node-<triple>[.exe]
  *
  *   node scripts/prepare.mjs [--target <triple>] [--skip-web-build]
@@ -42,6 +43,7 @@ export async function prepare({ target, skipWebBuild = false } = {}) {
 
   const native = await installNative({ target });
   log(`native modules for ${target.triple} (${formatBytes(native.bytes)}); pruned ${native.removed.join(", ") || "nothing"}`);
+  if (native.msvcRuntime) log(`Visual C++ runtime ${native.msvcRuntime.version} next to the native modules (${native.msvcRuntime.files.length} files)`);
 
   const node = await fetchNode({ target });
   log(`node v${node.version} → ${node.output} (${formatBytes(node.bytes)})`);
@@ -59,6 +61,8 @@ export async function prepare({ target, skipWebBuild = false } = {}) {
     nodeSha256: node.sha256,
     dependencies: native.dependencies,
     pruned: native.removed,
+    // Windows only: the app-local Visual C++ runtime (version and files).
+    msvcRuntime: native.msvcRuntime ? { version: native.msvcRuntime.version, files: native.msvcRuntime.files } : null,
     sizes,
     preparedAt: new Date().toISOString(),
   };

@@ -11,7 +11,9 @@
  * bundle.
  *
  * 1. Loads the native modules with the packaged Node from resources/server
- *    (sharp, onnxruntime-node, @huggingface/transformers, ipx).
+ *    (sharp, onnxruntime-node, @huggingface/transformers, ipx). For Windows
+ *    it first checks that every Visual C++ runtime DLL they import sits next
+ *    to them: the build machine has the redistributable, a user's PC may not.
  * 2. Starts binaries/node-<triple> resources/server/server.cjs exactly like the
  *    shell does (managed mode, temporary data and cache directories, piped
  *    stdin, inherited configuration stripped by the shell's rule, a working
@@ -30,6 +32,7 @@ import path from "node:path";
 import {
   SERVER_RESOURCES_DIR, WEB_RESOURCES_DIR, exists, isMain, log, nodeBinaryPath, readAppVersion, targetFromArgv,
 } from "./common.mjs";
+import { missingMsvcRuntime } from "./msvc-runtime.mjs";
 
 const READY_TIMEOUT_MS = 30_000;
 const EXIT_TIMEOUT_MS = 15_000;
@@ -154,6 +157,14 @@ export async function smoke({ target, port = 0, keep = false, app } = {}) {
   const dataDir = path.join(work, "data");
   const cacheDir = path.join(work, "cache");
   try {
+    if (target.os === "win32") {
+      const missing = await missingMsvcRuntime(path.join(serverDir, "node_modules"));
+      if (missing.length) {
+        const list = missing.map(({ dir, dlls }) => `${dir}: ${dlls.join(", ")}`).join("; ");
+        throw new Error(`the Visual C++ runtime is not next to the native modules that import it (${list}). Run node scripts/prepare.mjs on Windows.`);
+      }
+      log("the Visual C++ runtime the native modules import is app-local");
+    }
     await checkNativeModules(node, serverDir);
     const args = [
       serverScript,
