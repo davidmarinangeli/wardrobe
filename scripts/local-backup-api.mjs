@@ -21,6 +21,7 @@ import { isForwardedSameOriginRequest, isSameOriginRequest } from "./same-origin
  *   PUT  /api/local-backup/import/upload    raw zip body -> 202 { importId, stage }
  *   POST /api/local-backup/import/confirm   { importId, actionToken, replaceConfirmed, settings } -> 202
  *   POST /api/local-backup/import/cancel    { importId? } -> { status }
+ *   POST /api/local-backup/import/recover   {} -> { status: "recovered" | "idle" }
  *
  * The web import (Feature 06) is `createLocalBackupImportManager`
  * (`local-backup-restore.mjs`): it replaces the archive while the server
@@ -28,7 +29,9 @@ import { isForwardedSameOriginRequest, isSameOriginRequest } from "./same-origin
  * `archive-transaction.mjs`. Its recovery is also the coordinator's default
  * "local-backup" recovery, so an interrupted swap is resolved before any
  * writer even when this plugin never starts; the plugin registers the same
- * function.
+ * function. `import/recover` runs that recovery on demand (the card's
+ * "Riprova il ripristino" after `recovery_required`), exactly as a restart
+ * would, and answers once it has finished.
  *
  * Rules:
  * - No response ever carries a secret, encrypted or not: the settings are
@@ -303,6 +306,12 @@ export function localBackupApi(options = {}) {
     return importManager.cancel({ importId: body.importId });
   }
 
+  async function recoverImport(req) {
+    const body = await readJsonBody(req);
+    if (Object.keys(body).length) throw new LocalBackupError("invalid_request");
+    return importManager.recover();
+  }
+
   async function handler(req, res, next) {
     const url = new URL(req.url || "/", "http://localhost");
     if (!url.pathname.startsWith(ROUTE_PREFIX)) return next();
@@ -311,7 +320,7 @@ export function localBackupApi(options = {}) {
     try {
       const routes = {
         status: "GET", "export/check": "POST", "export/download": "GET",
-        "import/upload": "PUT", "import/confirm": "POST", "import/cancel": "POST",
+        "import/upload": "PUT", "import/confirm": "POST", "import/cancel": "POST", "import/recover": "POST",
       };
       if (!Object.prototype.hasOwnProperty.call(routes, route)) throw new LocalBackupError("not_found");
       if (method !== routes[route]) {
@@ -329,6 +338,7 @@ export function localBackupApi(options = {}) {
         if (!importManager) throw new LocalBackupError("not_found");
         if (route === "import/upload") return json(res, 202, await upload(req));
         if (route === "import/confirm") return json(res, 202, await confirmImport(req));
+        if (route === "import/recover") return json(res, 200, await recoverImport(req));
         return json(res, 200, await cancelImport(req));
       }
       // A plain GET (the page's <a download>): only a request the browser

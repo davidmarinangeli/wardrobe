@@ -5,7 +5,9 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { groupOfKey } from "../shared/portable-settings.mjs";
-import { ArchiveMaintenanceError, archiveMaintenanceStatus, processAlive, withArchiveMaintenance } from "./archive-coordinator.mjs";
+import {
+  ArchiveMaintenanceError, archiveMaintenanceStatus, ensureArchiveRecovered, processAlive, withArchiveMaintenance,
+} from "./archive-coordinator.mjs";
 import { buildArchiveInventory, validateArchive } from "./archive-store.mjs";
 import { inventoryFingerprint, runArchiveSwap, syncDirectory } from "./archive-transaction.mjs";
 import { contentFingerprint } from "./cloudflare-r2-layout.mjs";
@@ -62,6 +64,14 @@ export { LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND };
  *    (`local_import`): the user picks the copy to keep in its activation
  *    preview. After an error before the swap or an in-process rollback it
  *    goes back to its previous mode.
+ * 6. A swap that wrote its journal and could not be closed verifiably leaves
+ *    the stage `recovery_required`, with the journal and the transaction
+ *    folder as evidence. The journal on disk is the only truth: once it is
+ *    gone, whoever resolved it (`recover()`, the "riprova il ripristino" of
+ *    the card, any writer's recovery, a restart), the import is let go at the
+ *    next request and the status shows the outcome the recovery recorded.
+ *    `recover()` runs the recovery a restart runs (`ensureArchiveRecovered`).
+ *    A coordination error before the journal moved nothing: a plain failure.
  *
  * Every error is a `LocalBackupError`: messages come from the code table,
  * details carry only paths, key names, reason codes and numbers. Passphrases
@@ -207,6 +217,8 @@ export function createLocalBackupImportManager({
   let stopping = false;
   /** The adoption of a staging left by a previous manager, while its quick checks run. */
   let adopting = null;
+  /** The recovery `recover()` runs (one at a time). */
+  let recovering = null;
 
   const call = async (fn, fallback = null) => {
     try { return typeof fn === "function" ? await fn() : fallback; } catch { return fallback; }
@@ -296,6 +308,8 @@ export function createLocalBackupImportManager({
       local: null, token: null, preview: null, cancelled: false,
       // `staging.json`: `persisted` once it describes this staging as written.
       createdAt, readyRecord: null, persisted: false, adopted: false,
+      // `recovery_required` only: puts the R2 sync back in its mode when no recovery was needed after all.
+      resumeSync: null,
     };
     current = entry;
     inFlight.add(transactionDir(importId));
@@ -570,6 +584,8 @@ export function createLocalBackupImportManager({
     if (managed()) throw new LocalBackupError("managed_by_desktop");
     if (stopping) throw new LocalBackupError("cancelled");
     if (!Number.isSafeInteger(contentLength) || contentLength < 1 || contentLength > MAX_BACKUP_BYTES) throw new LocalBackupError("invalid_request", { reason: "content_length_required" });
+    if (current?.stage === "recovery_required") await settleRecovered();
+    if (current?.stage === "recovery_required") throw new LocalBackupError("recovery_required");
     // A preview kept from before a restart is the import in progress.
     await ensureAdopted();
     if (stopping) throw new LocalBackupError("cancelled");
@@ -683,6 +699,8 @@ export function createLocalBackupImportManager({
     let previousMode = null;
     let paused = false;
     let committed = false;
+    // Set when the swap starts writing its journal: from then on the archive may have moved.
+    let journaled = false;
     let archiveGeneration = null;
     const backupInfo = { createdAt: entry.backup.createdAt, appVersion: entry.backup.appVersion, source: entry.backup.source, files: entry.backup.files, bytes: entry.backup.bytes };
     const baseResult = () => ({
@@ -710,7 +728,12 @@ export function createLocalBackupImportManager({
           expectedLocalFingerprint: token.localFingerprint || UNREADABLE_LOCAL, kind: LOCAL_BACKUP_KIND,
           extra: { backupId: entry.backup.backupId, backup: backupInfo, settingsGroups: groups },
           hooks: {
-            onRename: swapHooks.onRename, onJournalSave: swapHooks.onJournalSave, onDurability: swapHooks.onDurability,
+            onRename: swapHooks.onRename,
+            onJournalSave: async (label, journal) => {
+              journaled = true;
+              await swapHooks.onJournalSave?.(label, journal);
+            },
+            onDurability: swapHooks.onDurability,
             afterCommit: async ({ archiveGeneration: generation }) => {
               committed = true;
               archiveGeneration = generation;
@@ -762,14 +785,19 @@ export function createLocalBackupImportManager({
         logFailure("completion", error);
         return entry.result;
       }
-      if (safe.code === "recovery_required") {
-        // A rollback that could not be proven: everything stays as evidence,
-        // the R2 sync stays paused.
+      if (safe.code === "recovery_required" && journaled) {
+        // A swap that could not be closed verifiably: everything stays as
+        // evidence, the R2 sync stays paused. `settleRecovered` lets the
+        // import go once the journal is resolved.
         entry.stage = "recovery_required";
         entry.error = presentError(safe);
+        entry.resumeSync = paused ? () => call(() => r2.restoreAfterLocalImport(previousMode)) : null;
         log("[local-backup] import swap could not be closed verifiably; recovery is required");
         return null;
       }
+      // Nothing moved, or the rollback was proven: the sync goes back to its
+      // mode. That includes a coordination error before the journal (an
+      // unreadable maintenance record), which fails with `recovery_required`.
       if (paused) await call(() => r2.restoreAfterLocalImport(previousMode));
       if (RETRY_IN_PLACE.includes(safe.code) && await lstatOrNull(incomingDir(entry.importId))) {
         // Nothing moved and `incoming/` was not transformed: during a shutdown
@@ -802,6 +830,73 @@ export function createLocalBackupImportManager({
       await pending.catch(() => {});
       if (current?.promise === pending) break;
     }
+    await recovering?.catch(() => {});
+  }
+
+  // ------------------------------------------------------------ recovery
+
+  /**
+   * Lets go of an import in `recovery_required` once its journal is gone (a
+   * journal that cannot be checked counts as present: an error never drops
+   * the evidence). The recovery removes the transaction folder before the
+   * journal, so no journal means nothing is left to prove.
+   * - The recovery recorded this import's outcome (`last-result.json`): the
+   *   status shows it from now on, and the R2 sync stays paused as after any
+   *   recovery.
+   * - Nothing was recorded: no recovery ran, the swap itself rolled back
+   *   (or never moved a file) before failing on its control state. The import
+   *   becomes a plain failure and the R2 sync goes back to its mode.
+   */
+  async function settleRecovered() {
+    const entry = current;
+    if (entry?.stage !== "recovery_required") return;
+    if (await journalExists().catch(() => true)) return;
+    // An outcome file that cannot be read counts as this import's: the sync then stays paused.
+    const last = await readLastImportResult(archiveRoot);
+    const recorded = last ? last.importId === entry.importId : await lstatOrNull(paths.lastResult).then(Boolean, () => true);
+    if (current !== entry || entry.stage !== "recovery_required") return;
+    if (recorded) current = null;
+    else {
+      entry.stage = "failed";
+      entry.transfer = null;
+    }
+    await discard(entry);
+    if (!recorded) await entry.resumeSync?.();
+    entry.resumeSync = null;
+  }
+
+  async function runRecovery() {
+    const had = current?.stage === "recovery_required" || await journalExists().catch(() => true);
+    let failure = null;
+    try { await ensureArchiveRecovered(archiveRoot); }
+    catch (error) { failure = error; }
+    await settleRecovered();
+    if (await journalExists().catch(() => true)) {
+      // Codes only: the cause helps the manual procedure, never a path or a value.
+      log(`[local-backup] import recovery failed: ${failure?.code || failure?.cause?.code || failure?.name || "journal_kept"}`);
+      if (failure instanceof ArchiveMaintenanceError && failure.code === "archive_maintenance") throw toImportError(failure);
+      // A raw EBUSY/EPERM of a rollback rename is not wrapped by the coordinator.
+      throw new LocalBackupError("recovery_required", {}, failure ? { cause: failure } : {});
+    }
+    // Another provider's recovery (Drive, R2) failed: writers stay blocked by it.
+    if (failure) throw toImportError(failure);
+    return { status: had ? "recovered" : "idle" };
+  }
+
+  /**
+   * "Riprova il ripristino": runs the recovery a restart runs
+   * (`ensureArchiveRecovered`: every provider of this archive root, shared
+   * with the writers' own), then lets go of an import whose journal is
+   * resolved. `{ status: "recovered" }` when there was something to recover,
+   * `{ status: "idle" }` otherwise; `recovery_required` while the journal
+   * stays, `archive_maintenance` while the archive is busy.
+   */
+  function recover() {
+    if (managed()) return Promise.reject(new LocalBackupError("managed_by_desktop"));
+    if (stopping) return Promise.reject(new LocalBackupError("cancelled"));
+    if (confirming || (current && ACTIVE_STAGES.includes(current.stage))) return Promise.reject(new LocalBackupError("import_running"));
+    recovering ??= runRecovery().finally(() => { recovering = null; });
+    return recovering;
   }
 
   // ------------------------------------------------------------ adoption
@@ -886,6 +981,7 @@ export function createLocalBackupImportManager({
    * (and `last-result.json`).
    */
   async function cancel({ importId } = {}) {
+    if (current?.stage === "recovery_required") await settleRecovered();
     await ensureAdopted();
     const entry = current;
     if (!entry) {
@@ -947,11 +1043,13 @@ export function createLocalBackupImportManager({
   }
 
   /**
-   * `{ stage, importId, transfer, preview, result, error }` or null. Without
-   * an import in memory: a journal on disk is `recovery_required`; otherwise
-   * the last outcome (`last-result.json`), if any.
+   * `{ stage, importId, transfer, preview, result, error }` or null. An
+   * import in `recovery_required` is let go once its journal is resolved.
+   * Without an import in memory: a journal on disk is `recovery_required`;
+   * otherwise the last outcome (`last-result.json`), if any.
    */
   async function status() {
+    if (current?.stage === "recovery_required") await settleRecovered();
     await ensureAdopted();
     if (current) return present(current);
     if (await journalExists().catch(() => true)) {
@@ -982,7 +1080,7 @@ export function createLocalBackupImportManager({
         }
       } catch { /* best effort */ }
     },
-    receiveUpload, confirm, cancel, status,
+    receiveUpload, confirm, cancel, status, recover,
     /** True while an import holds the staging or the archive (upload to swap). */
     isRunning: () => Boolean(current && ACTIVE_STAGES.includes(current.stage)),
     /** Shutdown: stops uploads and extraction. A swap is never aborted. */
@@ -997,8 +1095,9 @@ export function createLocalBackupImportManager({
      * go of its import. A recorded preview (`ready`, or an adoption still
      * reading the local archive, which is not waited for) stays on disk for
      * the next manager; a failed one, or a preview without a record, is
-     * deleted; any other stage (`recovery_required`, `complete`) leaves its
-     * files as they are. Afterwards no folder of this manager is in flight.
+     * deleted; any other stage (`recovery_required` while its journal
+     * stays, `complete`) leaves its files as they are. Afterwards no folder
+     * of this manager is in flight.
      */
     async stop() {
       stopping = true;
@@ -1006,6 +1105,7 @@ export function createLocalBackupImportManager({
       if (current && ["uploading", "extracting", "verifying"].includes(current.stage)) current.controller.abort();
       await adopting;
       await settled();
+      await settleRecovered();
       const entry = current;
       if (!entry) return;
       if (entry.stage === "failed" || (entry.stage === "ready" && !entry.persisted)) await discard(entry);

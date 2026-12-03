@@ -246,16 +246,44 @@ function ImportPreview({ controller, snapshot, current }) {
   );
 }
 
+/** "Riprova il ripristino": the recovery a restart would run, on demand. */
+function RecoverButton({ controller, snapshot }) {
+  const busy = snapshot.importBusy === "recover";
+  return (
+    <div className="drive-actions">
+      <button type="button" className="primary-button" disabled={Boolean(snapshot.importBusy)} aria-busy={busy} onClick={() => void controller.recoverImport()}>
+        {busy && <SpinnerGap size={14} className="drive-spinner" aria-hidden="true" />}
+        {busy ? "Ripristino in corso…" : "Riprova il ripristino"}
+      </button>
+    </div>
+  );
+}
+
+/** A failure before anything moved, or a swap rolled back in place, whose coordination state could not be read or closed. */
+const COORDINATION_FAILED = "L’import non è riuscito e l’archivio su questo computer non è cambiato: lo stato di coordinamento dell’archivio non si è potuto leggere o chiudere correttamente. Se si ripete, riavvia Wardrobe.";
+
 function ImportOutcome({ controller, snapshot, current }) {
   const result = current.result;
   const settings = result?.settings;
   if (current.stage === "recovery_required") {
-    return <p className="drive-alert" role="status">{current.error?.message || "Un’operazione precedente sull’archivio non si è chiusa correttamente: riavvia Wardrobe."}</p>;
+    return (
+      <div className="drive-alert local-backup-error" role="status">
+        <p>
+          L’import si è interrotto e Wardrobe non è riuscito a dimostrare il ritorno all’archivio di prima. I file
+          dell’import restano da parte come prova e le modifiche all’archivio sono bloccate finché il ripristino non si chiude.
+        </p>
+        <p>
+          Chiudi i programmi che possono tenere aperti file nella cartella dei dati (antivirus, visualizzatori di immagini,
+          OneDrive o Dropbox), controlla lo spazio libero su disco, poi riprova. Anche un riavvio di Wardrobe ritenta il ripristino.
+        </p>
+        <RecoverButton controller={controller} snapshot={snapshot} />
+      </div>
+    );
   }
   if (current.stage === "failed" && !result) {
     return (
       <div className="drive-alert local-backup-error" role="status">
-        <p>{current.error?.message || "L’import non è riuscito. L’archivio su questo computer non è cambiato."}</p>
+        <p>{current.error?.code === "recovery_required" ? COORDINATION_FAILED : current.error?.message || "L’import non è riuscito. L’archivio su questo computer non è cambiato."}</p>
         {Array.isArray(current.error?.errors) && current.error.errors.length > 0 && (
           <ul className="local-backup-problems">{current.error.errors.slice(0, 20).map((line) => <li key={line}>{line}</li>)}</ul>
         )}
@@ -269,7 +297,7 @@ function ImportOutcome({ controller, snapshot, current }) {
       {committed
         ? <p>Backup importato{result.backup ? `: ${formatArchiveSummary(result.backup)}` : ""}{result.completedAt ? ` · ${formatImportDate(result.completedAt)}` : ""}.</p>
         : <p>L’import si è interrotto ed è stato annullato: l’archivio su questo computer è quello di prima.</p>}
-      {result?.recoveredAfterCrash && <p>Wardrobe si era chiuso durante l’import: l’operazione è stata completata al riavvio.</p>}
+      {result?.recoveredAfterCrash && <p>L’import non si era chiuso correttamente: Wardrobe l’ha concluso con il ripristino automatico.</p>}
       {settings && (
         <ul className="local-backup-values">
           {settings.applied.map((group) => <li key={`a-${group}`}>{importGroupLabel(group)}: applicate</li>)}
@@ -277,10 +305,10 @@ function ImportOutcome({ controller, snapshot, current }) {
           {settings.shadowed.length > 0 && <li>Restano in uso i valori dell’ambiente del processo per: {settings.shadowed.join(", ")}</li>}
         </ul>
       )}
-      {committed && (
+      {(committed || result?.recoveredAfterCrash) && (
         <ul className="local-backup-steps">
           <li>Le sincronizzazioni cloud non ripartono da sole. Se usavi Cloudflare R2, apri Cloud backup › Cloudflare R2 e scegli quale copia tenere.</li>
-          <li>Per Google Drive, ricollega l’account da Cloud backup › Google Drive se serve.</li>
+          {committed && <li>Per Google Drive, ricollega l’account da Cloud backup › Google Drive se serve.</li>}
         </ul>
       )}
       <div className="drive-actions"><button type="button" className="secondary-button" disabled={Boolean(snapshot.importBusy)} onClick={() => void controller.cancelImport()}>Chiudi</button></div>
@@ -304,6 +332,8 @@ export function LocalBackupRestoreCard({ controller, snapshot }) {
   const maintenance = status?.maintenance.active === true;
   const working = current && ["uploading", "extracting", "verifying", "swapping", "applying_settings"].includes(current.stage);
   const canUpload = !current || !["uploading", "extracting", "verifying", "ready", "swapping", "applying_settings", "recovery_required"].includes(current.stage);
+  // An upload refused because a journal is still on disk (a swap whose cleanup failed): the same retry.
+  const uploadNeedsRecovery = snapshot.importError?.code === "recovery_required" && (!current || ["complete", "failed"].includes(current.stage));
 
   const send = async () => {
     if (!file) return;
@@ -367,6 +397,7 @@ export function LocalBackupRestoreCard({ controller, snapshot }) {
       <div className="local-backup-outcome" aria-live="polite" role="status">
         <ImportError error={snapshot.importError} />
       </div>
+      {uploadNeedsRecovery && <RecoverButton controller={controller} snapshot={snapshot} />}
       <p className="drive-hint">
         A server fermo puoi anche usare <code>node scripts/server.mjs import-data --from &lt;file.zip&gt; --to data --replace</code>:
         tutti i passaggi sono in <code>docs/local-backup-operations.md</code>.

@@ -179,6 +179,7 @@ Plugin `localBackupApi`. Metodi non GET solo same-origin (`isSameOriginRequest`/
 | `PUT /api/local-backup/import/upload` | 06 | Corpo zip grezzo su disco privato, poi estrazione e verifica in background. |
 | `POST /api/local-backup/import/confirm` | 06 | `{ importId, actionToken, replaceConfirmed, settings: { groups, passphrase } }` → 202. |
 | `POST /api/local-backup/import/cancel` | 06 | Elimina lo staging. |
+| `POST /api/local-backup/import/recover` | 06 | `{}` → `{ status: "recovered" \| "idle" }`: dopo `recovery_required` esegue la recovery di un riavvio (`ensureArchiveRecovered`) e libera l'import se il journal è risolto; `409 recovery_required` se il journal resta, `503 archive_maintenance` se l'archivio è occupato. |
 
 **Admission.** Ogni `/api/*` gira dentro `withArchiveWriteLease` fino alla fine della risposta (`createArchiveAdmissionMiddleware`), e `withArchiveMaintenance` fallisce subito se eredita un lease. La Feature 05 sostituisce `isR2AdmissionExempt` con un generico `isAdmissionExempt(method, pathname)` (usato dal middleware e da `createArchiveRequestHandler`) che copre le esenzioni R2 esistenti più **tutte** le rotte `/api/local-backup/*`: sono loro a prendere un lease breve (cattura dell'export) o la manutenzione (swap). Un download da 20 GB non deve tenere un lease per tutta la durata, altrimenti ogni ripristino Drive/R2 resterebbe in attesa.
 

@@ -270,6 +270,16 @@ test("cross-origin requests, wrong methods and unknown routes are refused", asyn
   assert.equal((await request(server, "/api/local-backup/import/cancel", { method: "POST", body: {} })).status, 200);
   const put = await request(server, "/api/local-backup/import/upload", { method: "PUT", body: "zip" });
   assert.equal(put.status, 400, "a JSON body is not a zip upload");
+  // The retry of an interrupted import's recovery: POST with an empty body, same origin only.
+  assert.equal((await request(server, "/api/local-backup/import/recover")).status, 405);
+  const recoverKey = await request(server, "/api/local-backup/import/recover", { method: "POST", body: { force: true } });
+  assert.equal(recoverKey.status, 400);
+  assert.equal(recoverKey.json.error.code, "invalid_request");
+  const recoverCross = await request(server, "/api/local-backup/import/recover", { method: "POST", body: {}, origin: false, headers: { origin: "http://evil.example" } });
+  assert.equal(recoverCross.status, 403);
+  const recovered = await request(server, "/api/local-backup/import/recover", { method: "POST", body: {} });
+  assert.equal(recovered.status, 200, recovered.text);
+  assert.deepEqual(recovered.json, { status: "idle" }, "nothing to recover");
 });
 
 test("managed by the desktop app: status says so, every other route answers 409", async (t) => {
@@ -285,6 +295,9 @@ test("managed by the desktop app: status says so, every other route answers 409"
   assert.equal(download.status, 409);
   assert.equal(download.json.error.code, "managed_by_desktop");
   assert.equal(download.headers["content-disposition"], undefined);
+  const recover = await request(server, "/api/local-backup/import/recover", { method: "POST", body: {} });
+  assert.equal(recover.status, 409);
+  assert.equal(recover.json.error.code, "managed_by_desktop");
 });
 
 test("an invalid archive answers archive_invalid (409) with the problems and no download headers", async (t) => {

@@ -3,13 +3,13 @@ import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { ensureArchiveRecovered } from "../scripts/archive-coordinator.mjs";
+import { ArchiveMaintenanceError, ensureArchiveRecovered, registerArchiveRecovery, withArchiveWriteLease } from "../scripts/archive-coordinator.mjs";
 import { buildArchiveInventory, validateArchive } from "../scripts/archive-store.mjs";
 import { writeRestoreIntent } from "../scripts/cloudflare-r2-recovery.mjs";
 import { readR2SyncState } from "../scripts/cloudflare-r2-sync.mjs";
 import { headKey } from "../scripts/cloudflare-r2-layout.mjs";
 import { localBackupApi } from "../scripts/local-backup-api.mjs";
-import { readLastImportResult } from "../scripts/local-backup-recovery.mjs";
+import { readLastImportResult, recoverLocalBackupImport } from "../scripts/local-backup-recovery.mjs";
 import { startServer } from "../scripts/server.mjs";
 import { seedPopulated } from "./helpers/r2-archive-fixture.mjs";
 import { activateLocal, fakeS3, makeWorker, manualClock } from "./helpers/r2-sync-harness.mjs";
@@ -533,4 +533,179 @@ test("over HTTP: wrong passphrase is a 400 before any change, settings reach .en
   for (const secret of [...Object.values(settings.secrets), settings.passphrase, "not the right passphrase"]) {
     assert.equal(all.includes(secret), false, `secret in a response: ${secret.slice(0, 6)}`);
   }
+});
+
+// ------------------------------------------------------------ recovery_required
+
+/** An R2 worker that records whether the import paused it and put it back. */
+function recordingR2() {
+  const calls = [];
+  return {
+    calls,
+    worker: {
+      getSafeStatus: async () => ({ enabled: true }),
+      pauseForLocalImport: async () => { calls.push("pause"); return { enabled: true, paused: false, pausedReason: null }; },
+      restoreAfterLocalImport: async () => { calls.push("restore"); },
+    },
+  };
+}
+
+/**
+ * A rename hook for the swap: the second rename of the swap fails (after one
+ * file was moved) and, while `held.value` is true, every rollback rename
+ * fails too, like a file an antivirus keeps open.
+ */
+function failingRenames(held) {
+  let renames = 0;
+  return async (label) => {
+    if (!label.endsWith(":before")) return;
+    if (label.startsWith("rollback:")) {
+      if (held.value) throw Object.assign(new Error("held by another program"), { code: "EBUSY" });
+      return;
+    }
+    renames += 1;
+    if (renames === 2) throw Object.assign(new Error("disk gone"), { code: "EIO" });
+  };
+}
+
+const journalFile = (dataDir) => path.join(dataDir, ".local-backup", "import", "restore-journal.json");
+
+async function stuckImport(t, dataDir, backup, options = {}) {
+  const manager = makeManager(t, dataDir, options);
+  const ready = await uploadReady(manager, backup);
+  assert.equal(ready.stage, "ready", JSON.stringify(ready.error));
+  await manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+  const stuck = await waitStage(manager, ["recovery_required", "complete", "failed", "ready"]);
+  assert.equal(stuck.stage, "recovery_required", JSON.stringify(stuck));
+  return { manager, importId: ready.importId };
+}
+
+test("an unprovable rollback: recovery_required, a failed retry keeps the evidence, a successful retry restores the previous archive and frees the import", async (t) => {
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t);
+  const held = { value: true };
+  const r2 = recordingR2();
+  const { manager, importId } = await stuckImport(t, dataDir, backup, { swapHooks: { onRename: failingRenames(held) }, sync: { r2Worker: () => r2.worker } });
+
+  assert.equal(await exists(journalFile(dataDir)), true, "the journal is kept as evidence");
+  assert.equal(await exists(path.join(dataDir, ".local-backup", "import", importId)), true);
+  await assert.rejects(upload(manager, backup), { code: "recovery_required" }, "not import_running");
+  await assert.rejects(manager.cancel({ importId }), { code: "recovery_required" });
+  assert.deepEqual(r2.calls, ["pause"]);
+
+  // The recovery a restart runs, with the file still held: refused, nothing dropped.
+  registerArchiveRecovery(dataDir, "local-backup", () => recoverLocalBackupImport({ dataDir, onRename: failingRenames(held) }));
+  await assert.rejects(manager.recover(), { code: "recovery_required" });
+  assert.equal(await exists(journalFile(dataDir)), true);
+  assert.equal(await exists(path.join(dataDir, ".local-backup", "import", importId)), true);
+  assert.equal((await manager.status()).stage, "recovery_required");
+
+  // The file is released: the retry rolls back to the previous archive.
+  held.value = false;
+  assert.deepEqual(await manager.recover(), { status: "recovered" });
+  assert.deepEqual(await buildArchiveInventory(dataDir), before, "the previous archive, byte for byte");
+  assert.deepEqual(await importFolder(dataDir), ["last-result.json"]);
+  const outcome = await manager.status();
+  assert.equal(outcome.stage, "failed");
+  assert.equal(outcome.importId, importId);
+  assert.equal(outcome.result.outcome, "rolled_back");
+  assert.equal(outcome.result.recoveredAfterCrash, true);
+  assert.deepEqual(r2.calls, ["pause"], "the R2 sync stays paused after a recovery");
+
+  // Nothing left to recover; the import is free again.
+  assert.deepEqual(await manager.recover(), { status: "idle" });
+  const again = await uploadReady(manager, backup);
+  assert.equal(again.stage, "ready", JSON.stringify(again.error));
+  assert.deepEqual(await manager.cancel({ importId: again.importId }), { status: "cancelled" });
+  assert.deepEqual(await manager.cancel(), { status: "dismissed" });
+  assert.equal(await manager.status(), null);
+});
+
+test("any writer resolving the journal releases the import of the running manager", async (t) => {
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t);
+  const r2 = recordingR2();
+  const { manager, importId } = await stuckImport(t, dataDir, backup, { swapHooks: { onRename: failingRenames({ value: true }) }, sync: { r2Worker: () => r2.worker } });
+
+  // A writer request runs the default recovery before its own write.
+  await withArchiveWriteLease(dataDir, async () => {});
+  assert.equal(await exists(journalFile(dataDir)), false);
+  const outcome = await manager.status();
+  assert.equal(outcome.stage, "failed");
+  assert.equal(outcome.importId, importId);
+  assert.equal(outcome.result.outcome, "rolled_back");
+  assert.equal(outcome.result.recoveredAfterCrash, true);
+  assert.deepEqual(await buildArchiveInventory(dataDir), before);
+  assert.deepEqual(r2.calls, ["pause"]);
+  const again = await uploadReady(manager, backup);
+  assert.equal(again.stage, "ready", JSON.stringify(again.error));
+});
+
+test("a coordination error before the journal is a plain failure: staging removed, R2 back to its mode, archive untouched", async (t) => {
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t);
+  const r2 = recordingR2();
+  const maintenance = path.join(dataDir, ".google-drive", "archive-coordination", "maintenance.json");
+  let corrupt = true;
+  const manager = makeManager(t, dataDir, {
+    sync: { r2Worker: () => r2.worker },
+    testHooks: {
+      async beforeMaintenance() {
+        if (!corrupt) return;
+        await mkdir(path.dirname(maintenance), { recursive: true });
+        await writeFile(maintenance, "not a maintenance record");
+      },
+    },
+  });
+  const ready = await uploadReady(manager, backup);
+  await manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+  const failed = await waitStage(manager, ["failed", "recovery_required", "complete"]);
+  assert.equal(failed.stage, "failed", JSON.stringify(failed));
+  assert.equal(failed.error.code, "recovery_required");
+  assert.deepEqual(await importFolder(dataDir), [], "the staging is removed");
+  assert.deepEqual(r2.calls, ["pause", "restore"]);
+  assert.deepEqual(await buildArchiveInventory(dataDir), before);
+
+  corrupt = false;
+  const { rm } = await import("node:fs/promises");
+  await rm(maintenance, { force: true });
+  assert.deepEqual(await manager.cancel(), { status: "dismissed" });
+  const again = await uploadReady(manager, backup);
+  assert.equal(again.stage, "ready", JSON.stringify(again.error));
+});
+
+test("a control error of the swap after a proven rollback: no recovery is needed, a plain failure with R2 back to its mode", async (t) => {
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t);
+  const r2 = recordingR2();
+  let thrown = false;
+  const onJournalSave = async (label, journal) => {
+    if (!thrown && label === "journal:after" && journal.phase === "swapping") {
+      thrown = true;
+      throw new ArchiveMaintenanceError("archive_control_invalid");
+    }
+  };
+  const manager = makeManager(t, dataDir, { swapHooks: { onJournalSave }, sync: { r2Worker: () => r2.worker } });
+  const ready = await uploadReady(manager, backup);
+  await manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+  // The status sees no journal and no recorded outcome: nothing is left to recover.
+  const failed = await waitStage(manager, ["failed", "recovery_required", "complete", "ready"]);
+  assert.ok(thrown);
+  assert.equal(failed.stage, "failed", JSON.stringify(failed));
+  assert.equal(failed.importId, ready.importId);
+  assert.equal(await exists(journalFile(dataDir)), false, "the swap rolled back and cleaned its journal");
+  assert.equal(failed.error.code, "recovery_required");
+  assert.deepEqual(r2.calls, ["pause", "restore"]);
+  assert.deepEqual(await importFolder(dataDir), []);
+  assert.deepEqual(await buildArchiveInventory(dataDir), before);
+  assert.deepEqual(await manager.cancel(), { status: "dismissed" });
+  assert.equal(await manager.status(), null);
 });

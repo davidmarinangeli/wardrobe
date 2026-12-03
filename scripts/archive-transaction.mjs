@@ -189,9 +189,13 @@ export async function rollbackOperations(root, j, { journalFile, onRename, onJou
   await journalSave(journalFile, j, onJournalSave, onDurability);
 }
 
-/** Removes the transaction directory, then the journal (in that order: the journal is the evidence). */
+/**
+ * Removes the transaction directory, then the journal (in that order: the
+ * journal is the evidence). The removal is retried while an antivirus or an
+ * indexer holds a file of the rollback copy for a moment (Windows).
+ */
 export async function cleanupTransaction(controlDir, journalFile, transactionId, onDurability) {
-  await rm(path.join(controlDir, transactionId), { recursive: true, force: true });
+  await rm(path.join(controlDir, transactionId), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   await syncDirectory(controlDir, onDurability);
   await unlink(journalFile).catch((e) => { if (e.code !== "ENOENT") throw e; });
   await syncDirectory(controlDir, onDurability);

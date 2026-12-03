@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CANCEL_ROUTE, CHECK_ROUTE, CONFIRM_ROUTE, createLocalBackupController, formatArchiveSummary, formatBackupBytes, LOCAL_BACKUP_STATUS_ERROR,
-  localBackupDownloadUrl, presentLocalBackupError, STATUS_ROUTE, UPLOAD_ROUTE,
+  localBackupDownloadUrl, presentLocalBackupError, RECOVER_ROUTE, STATUS_ROUTE, UPLOAD_ROUTE,
 } from "../src/local-backup.js";
 
 const STATUS = { managed: false, archive: { files: 3120, bytes: 2_147_483_648 }, export: { running: false }, import: null, maintenance: { active: false } };
@@ -264,4 +264,38 @@ test("import: refused upload and wrong passphrase are shown; cancel sends the im
   assert.equal(offline.getSnapshot().importError.code, "upload_failed");
   other.stop();
   offline.stop();
+});
+
+test("recoverImport posts an empty body, shows a refusal and treats a lost connection as a status refresh", async () => {
+  let answer = () => response(409, { error: { code: "recovery_required", message: "Ripristino non riuscito.", retryable: false } });
+  const stuck = { stage: "recovery_required", importId: "imp-3", transfer: null, preview: null, result: null, error: { code: "recovery_required" } };
+  const server = fakeServer({
+    [STATUS_ROUTE]: () => response(200, { ...STATUS, import: stuck }),
+    [RECOVER_ROUTE]: () => answer(),
+  });
+  const { controller } = controllerFor(server);
+  await controller.start();
+  const busy = [];
+  controller.subscribe(() => busy.push(controller.getSnapshot().importBusy));
+
+  assert.equal(await controller.recoverImport(), false);
+  const sent = server.calls.find((call) => call.path === RECOVER_ROUTE);
+  assert.equal(sent.method, "POST");
+  assert.deepEqual(JSON.parse(sent.body), {});
+  assert.ok(busy.includes("recover"));
+  assert.equal(controller.getSnapshot().importBusy, null);
+  assert.equal(controller.getSnapshot().importError.code, "recovery_required");
+  assert.equal(controller.getSnapshot().importError.message, "Ripristino non riuscito.");
+
+  // The connection drops while the server recovers: not an error, the status tells.
+  answer = () => { throw new TypeError("network"); };
+  const statusReads = server.calls.filter((call) => call.path === STATUS_ROUTE).length;
+  assert.equal(await controller.recoverImport(), false);
+  assert.equal(controller.getSnapshot().importError, null);
+  assert.ok(server.calls.filter((call) => call.path === STATUS_ROUTE).length > statusReads, "the status is read again");
+
+  answer = () => response(200, { status: "recovered" });
+  assert.equal(await controller.recoverImport(), true);
+  assert.equal(controller.getSnapshot().importError, null);
+  controller.stop();
 });

@@ -16,8 +16,9 @@
  * progress), the server extracts and verifies it and the status carries the
  * preview (`status.import`); `confirmImport` sends the user's choice (and the
  * secrets passphrase, which is never kept in the snapshot), `cancelImport`
- * drops the staging or dismisses the outcome. While an import runs the
- * status is polled every second.
+ * drops the staging or dismisses the outcome, `recoverImport` retries the
+ * recovery of an import left in `recovery_required`. While an import runs
+ * the status is polled every second.
  */
 
 export const STATUS_ROUTE = "/api/local-backup/status";
@@ -26,6 +27,7 @@ export const DOWNLOAD_ROUTE = "/api/local-backup/export/download";
 export const UPLOAD_ROUTE = "/api/local-backup/import/upload";
 export const CONFIRM_ROUTE = "/api/local-backup/import/confirm";
 export const CANCEL_ROUTE = "/api/local-backup/import/cancel";
+export const RECOVER_ROUTE = "/api/local-backup/import/recover";
 
 /** Import stages during which the server works (the status is polled fast). */
 export const IMPORT_ACTIVE_STAGES = Object.freeze(["uploading", "extracting", "verifying", "swapping", "applying_settings"]);
@@ -244,7 +246,7 @@ export function createLocalBackupController({
     /** The last export started: `{ files, bytes, zipBytes, settings }`. */
     exported: null,
     exportError: null,
-    /** "upload" | "confirm" | "cancel" while that request runs. */
+    /** "upload" | "confirm" | "cancel" | "recover" while that request runs. */
     importBusy: null,
     /** `{ loaded, total }` while the browser sends the zip. */
     uploadProgress: null,
@@ -452,6 +454,28 @@ export function createLocalBackupController({
     }
   }
 
+  /**
+   * "Riprova il ripristino": the server runs the recovery a restart would run
+   * and answers once it has finished. A connection lost meanwhile is not a
+   * failure (the recovery goes on server-side): the status tells the outcome.
+   */
+  async function recoverImport() {
+    if (snapshot.importBusy) return false;
+    publish({ importBusy: "recover", importError: null });
+    try {
+      await send(RECOVER_ROUTE, { method: "POST", body: JSON.stringify({}) });
+      return true;
+    } catch (error) {
+      if (!stopped && error?.code !== "server_unreachable") publish({ importError: presentLocalBackupError(error) });
+      return false;
+    } finally {
+      if (!stopped) {
+        publish({ importBusy: null });
+        void refresh();
+      }
+    }
+  }
+
   return {
     getSnapshot: () => snapshot,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); },
@@ -473,6 +497,7 @@ export function createLocalBackupController({
     uploadBackup,
     confirmImport,
     cancelImport,
+    recoverImport,
     downloadUrl: localBackupDownloadUrl,
     clearMessages() { publish({ exportError: null, exported: null, importError: null }); },
   };

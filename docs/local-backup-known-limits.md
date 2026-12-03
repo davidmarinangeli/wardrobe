@@ -6,17 +6,9 @@ Quando un limite viene risolto, toglilo da questo file nello stesso commit.
 
 | # | Limite | Dove | Effetto |
 | --- | --- | --- | --- |
-| 2 | Dopo `recovery_required` l'import web resta bloccato fino al riavvio | Web | Serve riavviare il server; manca una procedura manuale se il recovery non riesce |
 | 3 | L'import web non conserva i dati precedenti | Web | Nessun ritorno indietro dopo il commit |
 | 5 | Il confronto dei nomi senza maiuscole è approssimato | Formato, zip | Casi limite con nomi non ASCII |
 | 6 | Il controllo "sync Google Drive attiva" vale "spenta" se lo stato non si legge | Web | Un import può partire con Drive attivo |
-
-## 2. `recovery_required` blocca l'import web fino al riavvio
-
-Se lo swap dell'import web fallisce e il ritorno all'archivio precedente non può essere dimostrato, il manager passa allo stato `recovery_required` e lo conserva in memoria (`confirm` in [scripts/local-backup-restore.mjs](../scripts/local-backup-restore.mjs)). Da lì un nuovo caricamento e l'annullamento sono rifiutati, e la sync R2 resta in pausa. Nel processo in esecuzione niente azzera lo stato né ritenta il recovery.
-
-- **Rimedio oggi**: riavviare il server. Il recovery predefinito del coordinatore ([scripts/local-backup-recovery.mjs](../scripts/local-backup-recovery.mjs)) ritenta prima di ogni scrittura: se riesce, l'import viene completato o annullato. Se anche lì il ritorno all'archivio precedente non è dimostrabile, l'archivio resta in manutenzione con il journal conservato come prova, e la guida d'uso non descrive ancora una procedura manuale per uscirne.
-- **Possibile gestione**: un'azione "riprova il ripristino" che esegue il recovery nel processo e, se riesce, azzera lo stato; documentare la procedura manuale per il caso in cui il recovery non riesce.
 
 ## 3. Nessuna copia dei dati precedenti dopo un import web
 
