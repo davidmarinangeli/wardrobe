@@ -586,11 +586,29 @@ fn describe(error: tauri_plugin_updater::Error) -> String {
         tauri_plugin_updater::Error::Reqwest(error) if error.is_connect() => {
             format!("The update server could not be reached ({error})")
         }
+        // A body that arrived whole but is not JSON is also a "decode" error.
+        tauri_plugin_updater::Error::Reqwest(error)
+            if error.is_decode() && caused_by_json(&error) =>
+        {
+            format!("The update server sent an invalid response ({error})")
+        }
         tauri_plugin_updater::Error::Reqwest(error) if error.is_body() || error.is_decode() => {
             format!("The connection was lost during the download ({error})")
         }
         other => other.to_string(),
     }
+}
+
+/// True when a JSON parse error is somewhere in `error`'s source chain.
+fn caused_by_json(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause.is::<serde_json::Error>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// `tauri-plugin-updater` against the endpoints and public key in
@@ -1147,6 +1165,29 @@ mod tests {
             assert!(temp.path().join(keep).exists(), "{keep} must stay");
         }
         assert!(remove_stale_installers(&temp.path().join("missing"), "Wardrobe").is_empty());
+    }
+
+    #[test]
+    fn only_a_json_cause_makes_a_decode_error_an_invalid_response() {
+        #[derive(Debug)]
+        struct Decode(Box<dyn std::error::Error + 'static>);
+        impl std::fmt::Display for Decode {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error decoding response body")
+            }
+        }
+        impl std::error::Error for Decode {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let json = || serde_json::from_str::<serde_json::Value>("<html>").unwrap_err();
+        assert!(caused_by_json(&Decode(Box::new(json()))));
+        assert!(caused_by_json(&Decode(Box::new(Decode(Box::new(json()))))));
+        let lost = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed");
+        assert!(!caused_by_json(&Decode(Box::new(lost))));
+        // The error itself is not its own cause.
+        assert!(!caused_by_json(&json()));
     }
 
     #[test]

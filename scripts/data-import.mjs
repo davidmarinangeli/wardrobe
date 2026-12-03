@@ -191,7 +191,9 @@ async function stageAndPlace({ target, state, now, warnings, prepare, onProgress
       backup = await freeSibling(`${target}.before-import-${stamp}`);
       try { await rename(target, backup); }
       catch (error) {
-        throw new DataImportError("target_busy", `Could not move ${target} aside (${error.code || error.message}). Stop the Wardrobe server and try again.`);
+        // The caller may have stopped its server already (the desktop app
+        // does): on Windows any open file in the folder blocks the rename.
+        throw new DataImportError("target_busy", `Could not move ${target} aside (${error.code || error.message}). A file in it is open in another program (a Wardrobe server still running on it, an editor, a backup or antivirus tool). Close it and try again.`);
       }
       if (!state.populated) warnings.push(`${target} held files but no wardrobe; they were moved to ${backup}`);
     } else if (state.targetInfo) {

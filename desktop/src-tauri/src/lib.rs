@@ -2,6 +2,7 @@
 //! the web app in the `wardrobe` window, the control panel in the `control`
 //! window, and lives in the tray or menu bar.
 
+pub mod autostart;
 pub mod backup;
 pub mod commands;
 pub mod config;
@@ -1122,6 +1123,10 @@ pub fn run() {
                 DesktopConfig::from_entries(entries.iter().map(|(k, v)| (k, v)));
             for warning in warnings {
                 log::warn!("{warning}");
+            }
+            // An earlier version left the launch-at-login entry unquoted.
+            if let Err(error) = autostart::quote_run_entry(&app.package_info().name) {
+                log::warn!("launch at login: {error}");
             }
             let layout = choose_layout(&handle)?;
             let stored = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);

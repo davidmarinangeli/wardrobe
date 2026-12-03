@@ -45,6 +45,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 
+[target.'cfg(windows)'.dependencies]
+# Quotes the launch-at-login `Run` value (src/autostart.rs). The same crate
+# and version `auto-launch` (tauri-plugin-autostart) already uses.
+windows-registry = "0.6"
+
 [dev-dependencies]
 tempfile = "3"
 # The mock runtime (`tauri::test::mock_app`) for the desktop.log fallback tests.

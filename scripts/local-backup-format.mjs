@@ -57,7 +57,7 @@ export const LOCAL_BACKUP_ERRORS = Object.freeze({
   insufficient_space: entry("Spazio su disco insufficiente.", 507, 1),
   target_exists: entry("La destinazione esiste già.", 409, 3),
   target_populated: entry("La cartella di destinazione contiene già un archivio.", 409, 3),
-  target_busy: entry("La cartella di destinazione è in uso: chiudi Wardrobe e riprova.", null, 1),
+  target_busy: entry("La cartella di destinazione è in uso: chiudi i programmi che la tengono aperta (Wardrobe compreso) e riprova.", null, 1),
   target_invalid: entry("La cartella di destinazione non è valida.", null, 1),
   managed_by_desktop: entry("Nell'app desktop il backup locale si gestisce dal pannello di controllo › Storage.", 409, 2),
   export_running: entry("C'è già un export in corso.", 409, null),

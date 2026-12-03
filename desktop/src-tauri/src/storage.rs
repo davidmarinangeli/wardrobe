@@ -83,7 +83,8 @@ pub fn clear_model_cache(cache_dir: &Path) -> Result<(), String> {
 /// Anything the user may have added before importing keeps the Replace
 /// prompt: a non-empty `outfits.json`, `inspo.json`, `wishlist.json` or
 /// `cheat-sheets.json`, a model reference photo, or a Google Drive connection
-/// (`.google-drive/`).
+/// (see [`drive_in_use`]; the `.google-drive/` folder alone is part of the
+/// skeleton).
 pub fn is_empty_wardrobe(data_dir: &Path) -> bool {
     if !is_empty_array(&data_dir.join("library.json")) {
         return false;
@@ -96,11 +97,39 @@ pub fn is_empty_wardrobe(data_dir: &Path) -> bool {
         .map(|entries| {
             entries.flatten().any(|entry| {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                name.starts_with("model-reference") || name == ".google-drive"
+                name.starts_with("model-reference")
             })
         })
         .unwrap_or(true);
-    catalogs_empty && !user_files && !has_files(&data_dir.join("imported"))
+    catalogs_empty
+        && !user_files
+        && !drive_in_use(&data_dir.join(".google-drive"))
+        && !has_files(&data_dir.join("imported"))
+}
+
+/// True when the server's private Google Drive folder holds a connection the
+/// user made: a connected account (`connection.json`), or a sync state that
+/// is enabled or names a Drive target. A fresh server writes the folder with
+/// a disabled `sync-state.json` and empty coordination folders at its first
+/// start, and that is not a connection. An unreadable state counts as one.
+fn drive_in_use(private_dir: &Path) -> bool {
+    if private_dir.join("connection.json").exists() {
+        return true;
+    }
+    let state = private_dir.join("sync-state.json");
+    if !state.exists() {
+        return false;
+    }
+    let parsed = fs::read_to_string(&state)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    match parsed {
+        Some(state) => {
+            state.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
+                || state.get("target").is_some_and(|target| !target.is_null())
+        }
+        None => true,
+    }
 }
 
 /// Catalogs besides `library.json` that hold what the user made.
@@ -167,9 +196,36 @@ mod tests {
         fs::write(data.join("model-reference.png"), b"png").unwrap();
         assert!(!is_empty_wardrobe(data), "a model reference counts");
         fs::remove_file(data.join("model-reference.png")).unwrap();
-        fs::create_dir_all(data.join(".google-drive")).unwrap();
-        assert!(!is_empty_wardrobe(data), "a Drive connection counts");
-        fs::remove_dir_all(data.join(".google-drive")).unwrap();
+        // The private Drive folder a fresh server writes is part of the skeleton.
+        let drive = data.join(".google-drive");
+        fs::create_dir_all(drive.join("archive-coordination/leases")).unwrap();
+        fs::create_dir_all(drive.join("previews")).unwrap();
+        fs::create_dir_all(data.join(".cloudflare-r2")).unwrap();
+        fs::write(data.join(".cloudflare-r2/verification.json"), "{}").unwrap();
+        let state = drive.join("sync-state.json");
+        fs::write(
+            &state,
+            r#"{"version":1,"enabled":false,"paused":true,"target":null,"phase":"disabled"}"#,
+        )
+        .unwrap();
+        assert!(
+            is_empty_wardrobe(data),
+            "the disabled Drive skeleton is not a connection"
+        );
+        fs::write(&state, r#"{"version":1,"enabled":true,"target":null}"#).unwrap();
+        assert!(!is_empty_wardrobe(data), "an enabled Drive sync counts");
+        fs::write(
+            &state,
+            r#"{"version":1,"enabled":false,"target":{"folderId":"f"}}"#,
+        )
+        .unwrap();
+        assert!(!is_empty_wardrobe(data), "a Drive target counts");
+        fs::write(&state, "{ not json").unwrap();
+        assert!(!is_empty_wardrobe(data), "an unreadable Drive state counts");
+        fs::write(&state, r#"{"version":1,"enabled":false,"target":null}"#).unwrap();
+        fs::write(drive.join("connection.json"), "{}").unwrap();
+        assert!(!is_empty_wardrobe(data), "a connected account counts");
+        fs::remove_dir_all(&drive).unwrap();
         assert!(is_empty_wardrobe(data));
         fs::write(data.join("library.json"), "[{\"id\":\"x\"}]").unwrap();
         assert!(!is_empty_wardrobe(data));

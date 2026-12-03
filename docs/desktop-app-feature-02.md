@@ -166,7 +166,7 @@ node scripts/server.mjs import-data --from <dir> --to <dataDir> [--replace] [-h|
 | Exit code | Meaning | `error.code` on stderr |
 | --- | --- | --- |
 | `0` | Imported | (summary on stdout) |
-| `1` | Unexpected failure, target is not a folder, target cannot be moved (`target_busy`: "Stop the Wardrobe server and try again") | `import_failed`, `target_invalid`, `target_busy` |
+| `1` | Unexpected failure, target is not a folder, target cannot be moved (`target_busy`: "A file in it is open in another program … Close it and try again") | `import_failed`, `target_invalid`, `target_busy` |
 | `2` | Usage error (missing or unknown flag, overlapping folders), or invalid source | `usage` (usage text on stderr for flag errors), `source_missing`, `source_invalid`, `archive_invalid` |
 | `3` | Target already holds a wardrobe and `--replace` was not given | `target_populated` |
 

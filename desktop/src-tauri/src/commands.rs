@@ -137,6 +137,9 @@ pub fn autostart_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
     let launcher = app.autolaunch();
     if enabled {
         launcher.enable().map_err(|e| e.to_string())?;
+        if let Err(error) = crate::autostart::quote_run_entry(&app.package_info().name) {
+            log::warn!("launch at login: {error}");
+        }
     } else {
         launcher.disable().map_err(|e| e.to_string())?;
     }
