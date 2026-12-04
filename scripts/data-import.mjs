@@ -62,10 +62,6 @@ function samePath(a, b) {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-// Shared with the web import, which names its kept previous archive the same way;
-// still exported from here, where it was first defined.
-export { importTimestamp };
-
 async function freeSibling(base) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const candidate = attempt ? `${base}-${attempt}` : base;

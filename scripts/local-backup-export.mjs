@@ -41,7 +41,7 @@ import { parseArgs } from "node:util";
 import {
   LEGACY_GEMINI_KEY, normalizePortableSettings, PORTABLE_CONFIG_KEY_LIST, PORTABLE_SECRET_KEY_LIST,
 } from "../shared/portable-settings.mjs";
-import { archiveMaintenanceStatus, ArchiveMaintenanceError, withArchiveWriteLease } from "./archive-coordinator.mjs";
+import { archiveMaintenanceStatus, ArchiveMaintenanceError, processAlive, withArchiveWriteLease } from "./archive-coordinator.mjs";
 import { ARCHIVE_CATALOGS, ARCHIVE_SCHEMA_VERSION, buildArchiveInventory, validateArchiveSnapshot } from "./archive-store.mjs";
 import { readEnvFile } from "./env-file.mjs";
 import { readFileWithRetry, renameWithRetry } from "./fs-durability.mjs";
@@ -90,12 +90,6 @@ function sameKey(a, b) {
 async function lstatOrNull(file) {
   try { return await lstat(file); }
   catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; }
-}
-
-function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return error.code === "EPERM"; }
 }
 
 function samePath(a, b) {

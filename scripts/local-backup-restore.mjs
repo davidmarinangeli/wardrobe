@@ -12,6 +12,7 @@ import { buildArchiveInventory, validateArchive } from "./archive-store.mjs";
 import { inventoryFingerprint, runArchiveSwap, syncDirectory } from "./archive-transaction.mjs";
 import { contentFingerprint } from "./cloudflare-r2-layout.mjs";
 import { readRestoreIntent } from "./cloudflare-r2-recovery.mjs";
+import { renameWithRetry } from "./fs-durability.mjs";
 import { isSemanticallyEmpty, readGoogleDriveSyncMode } from "./google-drive-sync.mjs";
 import { toLocalBackupError } from "./local-backup-export.mjs";
 import { LocalBackupError, MANIFEST_ENTRY, MAX_BACKUP_BYTES, PLACEHOLDER_SHA256 } from "./local-backup-format.mjs";
@@ -109,10 +110,8 @@ const STAGING_ENTRIES = Object.freeze(["incoming", "meta", STAGING_RECORD]);
 const STRAY_RECORD = /^staging\.json\.[0-9a-f-]{36}\.tmp$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
-/** File system errors that an antivirus or an indexer can cause for a moment (Windows): retried, never final. */
+/** File system errors that an antivirus or an indexer can cause for a moment (Windows): judged again later, never final. */
 const TRANSIENT_FS = new Set(["EBUSY", "EPERM", "EACCES", "EMFILE", "ENFILE", "EAGAIN"]);
-const RECORD_RENAME_ATTEMPTS = 5;
-const RECORD_RENAME_DELAY_MS = 50;
 
 /**
  * Imports in flight in this process (staging folders), shared by every
@@ -127,8 +126,6 @@ async function lstatOrNull(file) {
   try { return await lstat(file); }
   catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; }
 }
-
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** An error (or one of its causes) that a later attempt may not meet. */
 function transientFsError(error) {
@@ -361,13 +358,7 @@ export function createLocalBackupImportManager({
     try {
       const handle = await open(tmp, "wx", 0o600);
       try { await handle.writeFile(`${JSON.stringify(record)}\n`); await handle.sync(); } finally { await handle.close(); }
-      for (let attempt = 1; ; attempt += 1) {
-        try { await rename(tmp, file); break; }
-        catch (error) {
-          if (attempt >= RECORD_RENAME_ATTEMPTS || !TRANSIENT_FS.has(error.code)) throw error;
-          await delay(RECORD_RENAME_DELAY_MS);
-        }
-      }
+      await renameWithRetry(tmp, file);
       await syncDirectory(path.dirname(file));
       return true;
     } catch (error) {
