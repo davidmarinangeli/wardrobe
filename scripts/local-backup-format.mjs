@@ -154,8 +154,29 @@ export function portablePathError(value) {
 }
 
 /**
+ * The key two names share when some supported file system may treat them as
+ * the same name: canonical decomposition, then the full Unicode case mappings
+ * lower → upper → lower (locale-independent: `ß`, `ẞ` and `SS` all give
+ * `ss`, `ς` gives `σ`, `µ` gives `μ`, `ﬁ` gives `fi`), then canonical
+ * decomposition again. It is coarser than NTFS (simple upper case per UTF-16
+ * unit through the volume's table), APFS and ext4 casefold (normalization plus
+ * full case folding), so it never keeps apart two names one of them merges,
+ * except for case pairs newer than this runtime's Unicode tables. It also
+ * merges pairs that one of them keeps distinct (`ß`/`ss` on NTFS) or that
+ * none of them merges (`ı`/`i`): such a pair is refused, never silently
+ * accepted. A path's key is its segments' keys joined by `/`, since `/`
+ * never takes part in a case mapping or a decomposition.
+ * Extraction still checks the destination (`extractBackup`), which also
+ * catches NTFS 8.3 short names.
+ */
+export function portableNameKey(value) {
+  return String(value).normalize("NFD").toLowerCase().toUpperCase().toLowerCase().normalize("NFD");
+}
+
+/**
  * `null` when every path is portable and no two paths (or a path and the
- * directory of another) differ only by case; otherwise
+ * directory of another) have the same `portableNameKey`, that is, no two
+ * names that some supported file system may treat as one; otherwise
  * `[{ path, reason }]` with the `portablePathError` reasons plus `duplicate`
  * and `case_collision`.
  */
@@ -176,9 +197,10 @@ export function portablePathsError(paths) {
     exact.add(value);
     const segments = value.split("/");
     let collision = false;
+    const keys = segments.map(portableNameKey);
     for (let index = 1; index <= segments.length; index += 1) {
       const prefix = segments.slice(0, index).join("/");
-      if (!claim(prefix.toLowerCase(), prefix, index === segments.length)) collision = true;
+      if (!claim(keys.slice(0, index).join("/"), prefix, index === segments.length)) collision = true;
     }
     if (collision) problems.push({ path: value, reason: "case_collision" });
   }

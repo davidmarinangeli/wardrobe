@@ -6,14 +6,7 @@ Quando un limite viene risolto, toglilo da questo file nello stesso commit.
 
 | # | Limite | Dove | Effetto |
 | --- | --- | --- | --- |
-| 5 | Il confronto dei nomi senza maiuscole è approssimato | Formato, zip | Casi limite con nomi non ASCII |
 | 6 | Il controllo "sync Google Drive attiva" vale "spenta" se lo stato non si legge | Web | Un import può partire con Drive attivo |
-
-## 5. Confronto dei nomi senza maiuscole approssimato
-
-Per rifiutare un backup con due percorsi che un filesystem senza distinzione fra maiuscole e minuscole considererebbe uguali (`case_collision`), il codice confronta i nomi con `toLowerCase()` (`portablePathsError` in [scripts/local-backup-format.mjs](../scripts/local-backup-format.mjs), lettura dello zip in [scripts/local-backup-zip.mjs](../scripts/local-backup-zip.mjs)). NTFS e APFS usano regole proprie, che per alcuni caratteri non ASCII non coincidono con `toLowerCase()`: in quei casi il controllo può rifiutare due nomi che il filesystem terrebbe distinti, o accettarne due che farebbe coincidere. Nel secondo caso l'estrazione fallisce comunque, perché i file sono creati in modo esclusivo nello staging, e l'archivio non viene toccato.
-
-- **Possibile gestione**: limitare i nomi ammessi nel formato a un insieme su cui le regole coincidono, oppure verificare la collisione sul filesystem di destinazione durante l'estrazione.
 
 ## 6. Controllo della sync Google Drive permissivo in caso di errore
 

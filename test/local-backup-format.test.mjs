@@ -23,6 +23,7 @@ import {
   parseManifest,
   PLACEHOLDER_SHA256,
   portablePathError,
+  portableNameKey,
   portablePathsError,
   SECRETS_ENTRY,
   serializeManifest,
@@ -168,6 +169,46 @@ test("portablePathsError reports duplicates and case-insensitive collisions", ()
   assert.deepEqual(portablePathsError(["imported/CON.png", "ok.png"]), [{ path: "imported/CON.png", reason: "reserved_name" }]);
 });
 
+test("portableNameKey merges every pair NTFS, APFS or ext4 casefold treats as one name", () => {
+  const same = [
+    ["straße", "STRASSE"], // full folding (APFS, ext4 casefold)
+    ["ẞ", "ss"],
+    ["ς", "σ"],
+    ["ſ", "s"],
+    ["ﬁ", "fi"],
+    ["\u00b5", "\u03bc"], // micro sign and mu: full case folding (APFS, ext4 casefold) merges them, NTFS and toLowerCase() do not
+    ["\u03b9", "\u0345"], // iota and ypogegrammeni: full case folding (APFS, ext4 casefold) merges them, NTFS keeps them apart
+    ["\ua64b", "\u1c88"], // Cyrillic monograph uk: full case folding (APFS, ext4 casefold) merges them, NTFS keeps them apart
+    ["\u212a", "k"], // Kelvin sign
+    ["Café", "CAFÉ"],
+  ];
+  for (const [a, b] of same) assert.equal(portableNameKey(a), portableNameKey(b), `${a} / ${b}`);
+  for (const [a, b] of [["é", "e"], ["a", "b"], ["İ", "i"], ["ae", "æ"], ["giacca blu", "giacca~1"]]) {
+    assert.notEqual(portableNameKey(a), portableNameKey(b), `${a} / ${b}`);
+  }
+});
+
+test("portablePathsError refuses non-ASCII names that some file system folds together", () => {
+  const collisions = [
+    ["imported/straße.png", "imported/STRASSE.png"],
+    ["imported/ẞ.png", "imported/ss.png"],
+    ["imported/ς.png", "imported/σ.png"],
+    ["imported/ſ.png", "imported/s.png"],
+    ["imported/ﬁ.png", "imported/fi.png"],
+    ["imported/\u00b5.png", "imported/\u03bc.png"],
+    ["imported/a\u03b9.png", "imported/a\u0345.png"],
+    ["imported/\ua64b.png", "imported/\u1c88.png"],
+  ];
+  for (const [a, b] of collisions) {
+    assert.equal(portablePathError(a), null, a);
+    assert.equal(portablePathError(b), null, b);
+    assert.deepEqual(portablePathsError([a, b]), [{ path: b, reason: "case_collision" }], `${a} / ${b}`);
+  }
+  assert.deepEqual(portablePathsError(["imported/ß/a.png", "imported/SS/b.png"]), [{ path: "imported/SS/b.png", reason: "case_collision" }]);
+  assert.deepEqual(portablePathsError(["imported/straße", "imported/STRASSE/b.png"]), [{ path: "imported/STRASSE/b.png", reason: "case_collision" }]);
+  assert.equal(portablePathsError(["imported/é.png", "imported/e.png", "imported/giacca-blù.png", "imported/giacca-blu.png", "imported/ß/a.png", "imported/ß/b.png"]), null);
+});
+
 test("createManifest builds a canonical v1 manifest that validates", () => {
   const input = baseInput({
     settings: {
@@ -244,6 +285,12 @@ test("validateManifest refuses paths outside the allowlist, unportable names and
     value.archive.bytes = 6;
   });
   assert.throws(() => validateManifest(collision), (error) => error.code === "backup_invalid" && error.details.errors.some((line) => line.includes("case_collision")));
+  const folded = manifestWith((value) => {
+    value.archive.inventory = inventory(["library.json", "imported/straße.png", "imported/STRASSE.png"]);
+    value.archive.files = 3;
+    value.archive.bytes = 6;
+  });
+  assert.throws(() => validateManifest(folded), (error) => error.code === "backup_invalid" && error.details.errors.some((line) => line.includes("case_collision")));
   const duplicate = manifestWith((value) => {
     value.archive.inventory.files.push({ ...value.archive.inventory.files.at(-1) });
     value.archive.files += 1;

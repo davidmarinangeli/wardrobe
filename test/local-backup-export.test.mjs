@@ -255,6 +255,17 @@ test("unportable archive names are refused with backup_unportable_path", async (
   assert.deepEqual(await exportFolderEntries(dataDir), []);
 });
 
+test("names that only some file systems fold together are refused with case_collision", { skip: process.platform === "darwin" && "APFS cannot hold both names" }, async (t) => {
+  const dir = await tempDir(t);
+  const dataDir = path.join(dir, "data");
+  await seedBackupArchive(dataDir, { decoys: false });
+  await writeFile(path.join(dataDir, "imported", "straße.png"), "eszett");
+  await writeFile(path.join(dataDir, "imported", "STRASSE.png"), "double s", { flag: "wx" });
+  const error = await rejectsWith(captureExport({ dataDir, dryRun: true }), "backup_unportable_path");
+  assert.deepEqual(error.details.paths, [{ path: "imported/straße.png", reason: "case_collision" }]);
+  assert.deepEqual(await exportFolderEntries(dataDir), []);
+});
+
 test("an active maintenance refuses the capture with archive_maintenance (CLI exit 1)", async (t) => {
   const dir = await tempDir(t);
   const dataDir = path.join(dir, "data");

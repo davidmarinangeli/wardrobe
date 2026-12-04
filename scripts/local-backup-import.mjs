@@ -10,7 +10,9 @@
  *   (`data/<path>` with the declared size, the settings halves it declares and
  *   the manifest itself): anything extra or missing is `backup_invalid`;
  * - extraction writes only manifest entries, each one checked for size and
- *   SHA-256 while it streams, then confirms that the extracted folder is
+ *   SHA-256 while it streams and refused when the destination file system
+ *   already shows another backup path under that name (case, normalization
+ *   or an NTFS 8.3 short name), then confirms that the extracted folder is
  *   exactly the manifest's archive (`buildArchiveInventory` fed with the
  *   digests just verified, so no media file is read twice) and that its
  *   catalogs are valid and cite only present media (`validateArchiveSnapshot`);
@@ -332,6 +334,42 @@ function toImportError(error) {
 
 // ---------------------------------------------------------------- extraction
 
+const nameCollision = (relative) => invalid([`this file system shows two of the backup's paths under one name, so it cannot hold both (name_collision): ${label(relative)}`]);
+
+/**
+ * Prepares the destination of archive path `relative` inside `target`
+ * (exported for tests). Precondition: `target` was just created
+ * empty by the caller, which is its only writer, and `createdDirs` holds every
+ * folder (relative POSIX path) created under it so far. Each missing ancestor
+ * is created without `recursive` and recorded; then the destination must not
+ * exist. Since every manifest path is unique, a folder that already exists
+ * (`EEXIST`/`ENOTDIR`) or anything found at the destination can only be the
+ * file system showing an earlier path of the same backup under this name
+ * (case or normalization rules, NTFS 8.3 short names): `backup_invalid` with
+ * `name_collision`. Any other file system error is rethrown as it is.
+ */
+export async function prepareExtractionPath(target, relative, createdDirs) {
+  const segments = relative.split("/");
+  for (let index = 1; index < segments.length; index += 1) {
+    const folder = segments.slice(0, index).join("/");
+    if (createdDirs.has(folder)) continue;
+    try { await mkdir(path.join(target, ...segments.slice(0, index)), { mode: 0o700 }); }
+    catch (error) {
+      if (error?.code === "EEXIST" || error?.code === "ENOTDIR") throw nameCollision(relative);
+      throw error;
+    }
+    createdDirs.add(folder);
+  }
+  const destination = path.join(target, ...segments);
+  try { await lstat(destination); }
+  catch (error) {
+    if (error?.code === "ENOENT") return destination;
+    if (error?.code === "ENOTDIR") throw nameCollision(relative);
+    throw error;
+  }
+  throw nameCollision(relative);
+}
+
 /**
  * Extracts the archive of a backup zip into `targetDir` (which must not
  * exist; it is created `0700`). Only the manifest's `data/<path>` entries are
@@ -340,7 +378,9 @@ function toImportError(error) {
  * digests just verified, so no media file is read again) and must be exactly
  * the manifest's archive, and its catalogs must be valid and cite only
  * present media (`validateArchiveSnapshot`). A backup without `library.json`
- * is refused.
+ * is refused. Two paths that the destination file system treats as one name
+ * (`prepareExtractionPath`, or the exclusive create of the file) are
+ * `backup_invalid` with `name_collision`.
  *
  * `onProgress({ phase: "extracting" | "verifying", files, doneFiles, bytes, doneBytes })`
  * per chunk and per file, without throttling. On any failure or abort
@@ -368,18 +408,26 @@ export async function extractBackup({ from, targetDir, signal, onProgress } = {}
     created = true;
 
     const digests = new Map();
+    const createdDirs = new Set();
     let doneFiles = 0;
     let doneBytes = 0;
     report("extracting", 0, 0);
     for (const file of files) {
       if (signal?.aborted) throw new LocalBackupError("cancelled");
       const base = doneBytes;
-      const digest = await source.zip.extractTo(`${DATA_PREFIX}${file.path}`, path.join(target, ...file.path.split("/")), {
-        size: file.size,
-        sha256: file.sha256,
-        signal,
-        onProgress: (bytes) => report("extracting", doneFiles, base + bytes),
-      });
+      const destination = await prepareExtractionPath(target, file.path, createdDirs);
+      let digest;
+      try {
+        digest = await source.zip.extractTo(`${DATA_PREFIX}${file.path}`, destination, {
+          size: file.size,
+          sha256: file.sha256,
+          signal,
+          onProgress: (bytes) => report("extracting", doneFiles, base + bytes),
+        });
+      } catch (error) {
+        if (error?.code === "EEXIST") throw nameCollision(file.path);
+        throw error;
+      }
       digests.set(file.path, digest);
       doneFiles += 1;
       doneBytes += file.size;

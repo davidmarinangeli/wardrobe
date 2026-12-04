@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -14,7 +14,7 @@ import {
 import { exportBackupToFile } from "../scripts/local-backup-export.mjs";
 import { CONFIG_ENTRY, LocalBackupError, MANIFEST_ENTRY, SECRETS_ENTRY } from "../scripts/local-backup-format.mjs";
 import {
-  applySettingsToEnvFile, extractBackup, inspectBackup, readBackupSettings, runBackupInspectCli,
+  applySettingsToEnvFile, extractBackup, inspectBackup, prepareExtractionPath, readBackupSettings, runBackupInspectCli,
 } from "../scripts/local-backup-import.mjs";
 import { portableValueError } from "../shared/portable-settings.mjs";
 import { DECOY_PATHS, readBackupEntries, seedBackupArchive, sentinelSettings, sha256, tempDir, textSink } from "./helpers/local-backup-fixture.mjs";
@@ -300,6 +300,12 @@ test("hostile or inconsistent backups exit 2 and leave the target and its folder
       entries.set("data/library.json", Buffer.from(`${JSON.stringify(library, null, 2)}\n`));
       assert.ok(manifest.archive.inventory.files.some((file) => file.path === "library.json"));
     },
+    "names that only some file systems fold together": ({ entries, manifest }) => {
+      entries.set("data/imported/straße.png", Buffer.from("eszett"));
+      entries.set("data/imported/STRASSE.png", Buffer.from("double s"));
+      manifest.archive.inventory.files.push({ path: "imported/straße.png", size: 0, sha256: "0".repeat(64) }, { path: "imported/STRASSE.png", size: 0, sha256: "0".repeat(64) });
+      manifest.archive.inventory.files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+    },
     "Windows reserved name": ({ entries, manifest }) => {
       entries.set("data/imported/CON.png", png);
       manifest.archive.inventory.files.push({ path: "imported/CON.png", size: 0, sha256: "0".repeat(64) });
@@ -332,6 +338,7 @@ test("hostile or inconsistent backups exit 2 and leave the target and its folder
     "case-insensitive duplicate": /duplicate entry/,
     "settings/config.json changed after export": /settings\/config\.json does not match the manifest/,
     "catalog cites a media file that is not in the backup": /Referenced media is absent from inventory: imported\/ghost\.png/,
+    "names that only some file systems fold together": /duplicate entry: data\/imported\/STRASSE\.png|case_collision/,
     "Windows reserved name": /reserved_name/,
     "manifest from a future version": /unsupported backup version/,
     "encrypted archive": /encrypted backups are not supported/,
@@ -356,6 +363,86 @@ test("hostile or inconsistent backups exit 2 and leave the target and its folder
   }
   assert.ok(!(await exists(path.join(base, ".env"))), "no settings were written");
   assert.ok(!(await exists(path.join(base, "evil.png"))) && !(await exists(path.join(path.dirname(base), "evil.png"))));
+});
+
+test("prepareExtractionPath creates each missing folder once and refuses a name the file system already shows", async (t) => {
+  const base = await tempDir(t, "wardrobe-lb-prepare-");
+  const target = path.join(base, "data");
+  await mkdir(target);
+  const created = new Set();
+  const deep = await prepareExtractionPath(target, "imported/sub/deep/a.png", created);
+  assert.equal(deep, path.join(target, "imported", "sub", "deep", "a.png"));
+  assert.deepEqual([...created], ["imported", "imported/sub", "imported/sub/deep"]);
+  assert.ok((await stat(path.join(target, "imported", "sub", "deep"))).isDirectory());
+  assert.ok(!(await exists(deep)));
+  await writeFile(deep, "a");
+  assert.equal(await prepareExtractionPath(target, "imported/sub/b.png", created), path.join(target, "imported", "sub", "b.png"), "a folder created earlier is reused");
+  assert.deepEqual([...created], ["imported", "imported/sub", "imported/sub/deep"]);
+
+  const collides = async (relative) => {
+    const error = await rejectsWith(prepareExtractionPath(target, relative, created), "backup_invalid");
+    assert.deepEqual(error.details.errors, [`this file system shows two of the backup's paths under one name, so it cannot hold both (name_collision): ${relative}`]);
+  };
+  await collides("imported/sub/deep/a.png"); // something is already at the destination
+  await mkdir(path.join(target, "imported", "other"));
+  await collides("imported/other/c.png"); // a folder this extraction did not create (EEXIST)
+  await collides("imported/sub/deep/a.png/x.png"); // a file where a folder is needed (EEXIST)
+  assert.ok(!(await exists(path.join(target, "imported", "other", "c.png"))));
+  if (process.platform !== "win32") {
+    created.add("imported/sub/deep/a.png");
+    await collides("imported/sub/deep/a.png/y/z.png"); // mkdir under a file (ENOTDIR)
+    await collides("imported/sub/deep/a.png/z.png"); // lstat under a file (ENOTDIR)
+  }
+
+  await assert.rejects(prepareExtractionPath(path.join(base, "missing"), "imported/a.png", new Set()), (error) => {
+    assert.ok(!(error instanceof LocalBackupError), "other file system errors stay as they are");
+    assert.equal(error.code, "ENOENT");
+    return true;
+  });
+});
+
+/** `true` when `dir`'s volume shows NTFS 8.3 short names for new files and folders. */
+async function shortNamesAlias(dir) {
+  await writeFile(path.join(dir, "giacca blu.png"), "probe");
+  await mkdir(path.join(dir, "giacca blu"));
+  try {
+    return (await lstat(path.join(dir, "giacca~1.png"))).isFile() && (await lstat(path.join(dir, "giacca~1"))).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+test("two paths that one name aliases on the destination (NTFS 8.3 short names) are backup_invalid name_collision", async (t) => {
+  const { base, zip } = await makeBackup(t);
+  const probe = path.join(base, "probe");
+  await mkdir(probe);
+  if (!(await shortNamesAlias(probe))) { t.skip("the temporary volume has no 8.3 short names"); return; }
+  const forged = path.join(base, "forged");
+  await mkdir(forged);
+  const pairs = {
+    file: ["imported/giacca blu.png", "imported/giacca~1.png"],
+    folder: ["imported/giacca blu/a.png", "imported/giacca~1/b.png"],
+  };
+  for (const [kind, [first, second]] of Object.entries(pairs)) {
+    const file = await forgeBackup(zip, path.join(forged, `${kind}.zip`), ({ entries, manifest }) => {
+      entries.set(`data/${first}`, Buffer.from(`first ${kind}`));
+      entries.set(`data/${second}`, Buffer.from(`second ${kind}`));
+      manifest.archive.inventory.files.push({ path: first, size: 0, sha256: "0".repeat(64) }, { path: second, size: 0, sha256: "0".repeat(64) });
+      manifest.archive.inventory.files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+      assert.ok(manifest.archive.inventory.files.findIndex((entry) => entry.path === first) < manifest.archive.inventory.files.findIndex((entry) => entry.path === second), "the long name is extracted first");
+    }, { resync: true });
+    const targetDir = path.join(base, `staging-${kind}`, "data");
+    const error = await rejectsWith(extractBackup({ from: file, targetDir }), "backup_invalid");
+    assert.deepEqual(error.details.errors, [`this file system shows two of the backup's paths under one name, so it cannot hold both (name_collision): ${second}`], kind);
+    assert.ok(!(await exists(targetDir)), `${kind}: the extraction folder is removed`);
+
+    const target = path.join(base, `fresh-${kind}`, "data");
+    const { code, stdout, stderr } = await runImport(["--from", file, "--to", target], { cwd: base });
+    assert.equal(code, IMPORT_DATA_EXIT.invalid, `${kind}: ${stderr}`);
+    assert.equal(stdout, "");
+    assert.equal(errorOf(stderr).code, "backup_invalid");
+    assert.ok(!(await exists(target)), `${kind}: no target is created`);
+  }
 });
 
 test("extractBackup removes its folder on abort and refuses an existing folder", async (t) => {

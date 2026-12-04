@@ -17,7 +17,7 @@ Never in a backup: `.env`, `.google-drive/` (OAuth tokens, Drive sync state), `.
 
 The zip uses no compression (images are already compressed), so its size is about the size of the archive. Inside, `data/` is exactly a data folder that `import-data` accepts: unzipping by hand gives you a portable folder without any Wardrobe tool.
 
-An invalid archive (a catalog that cites a missing image, a broken catalog) is never exported: the export fails with the list of problems. File names that cannot be created on every system (`:` or `?` in a name, `CON`, a trailing dot, two names that differ only in case…) fail the export too (`backup_unportable_path`): rename them first.
+An invalid archive (a catalog that cites a missing image, a broken catalog) is never exported: the export fails with the list of problems. File names that cannot be created on every system (`:` or `?` in a name, `CON`, a trailing dot, two names that differ only in case, non-ASCII pairs included, such as `straße.png` and `STRASSE.png`, which macOS treats as one name…) fail the export too (`backup_unportable_path`): rename them first.
 
 ## 2. Export
 
@@ -75,6 +75,7 @@ node scripts/server.mjs import-data --from ~/Backups/wardrobe.zip --to data --re
 
 - Every file is verified (size and SHA-256 against the manifest) while it is extracted directly next to the target; nothing is placed until everything checked out.
 - `--settings apply` writes the backup's settings to `<root>/.env` (default: the current directory) after the data is in place. Groups are `ai`, `google-drive` and `cloudflare-r2`; each is applied whole or not at all, and only the keys it carries are written (other lines of `.env` stay). If a chosen group has secrets, the passphrase is asked for on a terminal or read with `--passphrase-stdin`. A key also set in the process environment wins over `.env` and is reported in `settings.shadowed`.
+- A backup whose paths this file system cannot keep apart is refused with `backup_invalid` (`name_collision` in `errors`, exit `2`) before anything is placed, and the staging folder is removed. It happens only with a backup made on another system, for example one holding both `giacca blu.png` and `giacca~1.png`, restored onto a Windows volume that creates 8.3 short names: the backup itself may be sound, so restore it on a volume without 8.3 short names (or on macOS/Linux), rename one of the two files and make a new backup.
 - A plain folder works too: `--from <dir>` with a data folder (a clone's `data/`, an `r2-export`, or the `data/` folder of an unzipped backup).
 - The copy is staged in a hidden folder next to the target, `.<data>.import-<timestamp>`, with a small `owner.json` (the process id). If `import-data` is interrupted (killed, a power loss, the desktop app's timeout) that folder stays, as large as the archive; the next `import-data` into the same folder, before checking the free space, and the next server start remove it once the process that made it has ended. A folder without `owner.json` is removed once it is an hour old, one whose `owner.json` is more than seven days old even if its process id now belongs to another program, and one whose `owner.json` exists but cannot be read is left for a later run. A staging folder that holds the `--from` source is never removed, and `<data>.before-import-*` folders never are.
 

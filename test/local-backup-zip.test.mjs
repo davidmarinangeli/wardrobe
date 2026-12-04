@@ -367,6 +367,8 @@ test("hostile zips are refused with backup_invalid and nothing is written outsid
     "dos directory attribute": [{ name: "data/imported/dir", data: Buffer.alloc(0), external: 0x10, versionMadeBy: 20 }],
     duplicate: [{ name: "data/imported/a.png", data: png }, { name: "data/imported/a.png", data: png }],
     "case-insensitive duplicate": [{ name: "data/imported/a.png", data: png }, { name: "data/imported/A.png", data: png }],
+    "non-ASCII case-folded duplicate": [{ name: "data/imported/straße.png", data: png }, { name: "data/imported/STRASSE.png", data: png }],
+    "micro sign and mu": [{ name: "data/imported/\u00b5.png", data: png }, { name: "data/imported/\u03bc.png", data: png }],
     "stored size mismatch": [{ name: "data/imported/a.png", data: png, uncompressedSize: png.length + 5 }],
     "entries claim more than the file": [{ name: "data/imported/a.png", data: png, compressedSize: 900_000_000, uncompressedSize: 900_000_000 }],
   };

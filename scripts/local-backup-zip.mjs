@@ -19,7 +19,7 @@ import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
 import yazl from "yazl";
 import { safeArchivePath } from "../shared/portable-assets.mjs";
-import { LocalBackupError, MAX_BACKUP_FILES, MAX_MANIFEST_BYTES } from "./local-backup-format.mjs";
+import { LocalBackupError, MAX_BACKUP_FILES, MAX_MANIFEST_BYTES, portableNameKey } from "./local-backup-format.mjs";
 
 /** Fixed modification time of every entry, so equal inputs give equal bytes. */
 export const ZIP_ENTRY_MTIME = new Date(Date.UTC(2000, 0, 1, 0, 0, 0));
@@ -266,8 +266,8 @@ function entryProblem(entry) {
 /**
  * Opens a backup zip and reads its central directory. Rejects with
  * `backup_invalid` (entries that are compressed, encrypted, not regular
- * files, directories, with unsafe or duplicate names, case-insensitive
- * duplicates included, stored sizes that disagree, entries that together
+ * files, directories, with unsafe or duplicate names, names with the same
+ * `portableNameKey` included, stored sizes that disagree, entries that together
  * claim more bytes than the file holds, or anything yauzl refuses) and
  * `backup_too_large` (more than `MAX_ZIP_ENTRIES` entries). File system
  * errors (e.g. `ENOENT`) are rethrown as they are.
@@ -310,7 +310,7 @@ export async function openBackupZip(file) {
       zipfile.on("entry", (entry) => {
         const problem = entryProblem(entry);
         if (problem) { abort(invalid(problem)); return; }
-        const key = entry.fileName.toLowerCase();
+        const key = portableNameKey(entry.fileName);
         if (records.has(entry.fileName) || folded.has(key)) { abort(invalid(`duplicate entry: ${label(entry.fileName)}`)); return; }
         folded.add(key);
         claimed += entry.compressedSize;
