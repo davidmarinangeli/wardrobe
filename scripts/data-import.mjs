@@ -33,6 +33,7 @@ import { archiveActivity, processAlive } from "./archive-coordinator.mjs";
 import { buildArchiveInventory, createArchiveSnapshot, hashArchiveFile, validateArchive } from "./archive-store.mjs";
 import { catalogGeneration, transformRestoredArchive } from "./archive-transaction.mjs";
 import { LocalBackupError, localBackupErrorPayload } from "./local-backup-format.mjs";
+import { importTimestamp } from "./local-backup-recovery.mjs";
 import { isManagedConfigValue, MANAGED_CONFIG_ENV } from "./runtime-config.mjs";
 
 export const IMPORT_DATA_EXIT = Object.freeze({ ok: 0, failed: 1, invalid: 2, targetPopulated: 3 });
@@ -61,10 +62,9 @@ function samePath(a, b) {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-/** `20261126T153012Z`: sortable and safe in a file name on every platform. */
-export function importTimestamp(date = new Date()) {
-  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-}
+// Shared with the web import, which names its kept previous archive the same way;
+// still exported from here, where it was first defined.
+export { importTimestamp };
 
 async function freeSibling(base) {
   for (let attempt = 0; attempt < 100; attempt += 1) {

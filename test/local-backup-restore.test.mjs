@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
@@ -8,8 +8,11 @@ import { buildArchiveInventory, validateArchive } from "../scripts/archive-store
 import { writeRestoreIntent } from "../scripts/cloudflare-r2-recovery.mjs";
 import { readR2SyncState } from "../scripts/cloudflare-r2-sync.mjs";
 import { headKey } from "../scripts/cloudflare-r2-layout.mjs";
+import { importDataFolder } from "../scripts/data-import.mjs";
 import { localBackupApi } from "../scripts/local-backup-api.mjs";
-import { readLastImportResult, recoverLocalBackupImport } from "../scripts/local-backup-recovery.mjs";
+import {
+  freePreviousArchiveName, importTimestamp, keepPreviousArchive, normalizeImportResult, readLastImportResult, recoverLocalBackupImport,
+} from "../scripts/local-backup-recovery.mjs";
 import { startServer } from "../scripts/server.mjs";
 import { seedPopulated } from "./helpers/r2-archive-fixture.mjs";
 import { activateLocal, fakeS3, makeWorker, manualClock } from "./helpers/r2-sync-harness.mjs";
@@ -90,6 +93,17 @@ async function exists(file) {
   try { await lstat(file); return true; } catch { return false; }
 }
 
+/** The previous archives kept next to `dataDir` (`<data>.before-import-*`). */
+async function keptBeside(dataDir) {
+  const prefix = `${path.basename(dataDir)}.before-import-`;
+  return (await readdir(path.dirname(dataDir))).filter((name) => name.startsWith(prefix)).sort();
+}
+
+/** The `previousArchive` of a result that kept an archive with `inventory`. */
+function keptResult(inventory, location, name) {
+  return { kept: true, location, name, files: inventory.files.length, bytes: inventory.files.reduce((total, file) => total + file.size, 0), reason: null };
+}
+
 test("over a real server: upload, preview, confirmation and an archive replaced by the backup", async (t) => {
   const { root, dataDir } = await makeRoot(t);
   const backup = await makeBackupZip(t);
@@ -159,6 +173,15 @@ test("over a real server: upload, preview, confirmation and an archive replaced 
   assert.equal(last.recoveredAfterCrash, false);
   assert.equal(last.settings, null);
 
+  // The replaced archive is kept next to the data folder, byte for byte.
+  const kept = await keptBeside(dataDir);
+  assert.equal(kept.length, 1, kept.join(", "));
+  assert.match(kept[0], /^data\.before-import-\d{8}T\d{6}Z$/);
+  assert.deepEqual(await buildArchiveInventory(path.join(root, kept[0])), before);
+  assert.deepEqual(done.result.previousArchive, keptResult(before, "beside_data", kept[0]));
+  assert.deepEqual(last.previousArchive, done.result.previousArchive);
+  if (process.platform !== "win32") assert.equal((await stat(path.join(root, kept[0]))).mode & 0o777, 0o700);
+
   // The token was single use.
   const reused = await request(server, "/api/local-backup/import/confirm", { method: "POST", body: { importId: uploaded.json.importId, actionToken: preview.actionToken, replaceConfirmed: true } });
   assert.equal(reused.status, 409);
@@ -183,6 +206,169 @@ test("an empty local archive needs no replace confirmation; decision to_empty", 
   const done = await waitStage(manager, ["complete", "failed"]);
   assert.equal(done.stage, "complete", JSON.stringify(done.error));
   assert.deepEqual(await contentMap(dataDir), await contentMap(backup.sourceDir));
+  // Nothing worth keeping: no copy of the empty archive.
+  assert.equal(done.result.previousArchive, null);
+  assert.deepEqual(await keptBeside(dataDir), []);
+  assert.deepEqual(await readdir(path.join(dataDir, ".local-backup")), ["import"]);
+});
+
+test("the previous archive: kept beside the data folder and usable, a taken name gets a suffix, the fallback inside .local-backup, never a failed import", async (t) => {
+  const clock = Date.parse("2026-12-03T08:09:10.000Z");
+  const stamp = importTimestamp(new Date(clock));
+  assert.equal(stamp, "20261203T080910Z");
+  const backup = await makeBackupZip(t);
+  const backupContent = await contentMap(backup.sourceDir);
+
+  async function importWith({ onRename, prepare, name = "data" } = {}) {
+    const dataDir = path.join(await tempDir(t), name);
+    await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+    await prepare?.(dataDir);
+    const before = await buildArchiveInventory(dataDir);
+    const lines = [];
+    const manager = makeManager(t, dataDir, { now: () => clock, swapHooks: { onRename }, log: (line) => lines.push(line) });
+    const ready = await uploadReady(manager, backup);
+    await manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+    const done = await waitStage(manager, ["complete", "failed", "recovery_required"]);
+    assert.equal(done.stage, "complete", JSON.stringify(done.error));
+    assert.deepEqual(await contentMap(dataDir), backupContent, "the archive is the backup's");
+    assert.deepEqual(await importFolder(dataDir), ["last-result.json"], "no journal or staging left");
+    assert.deepEqual((await readLastImportResult(dataDir)).previousArchive, done.result.previousArchive);
+    return { dataDir, before, done, lines, manager };
+  }
+
+  // 1) Kept beside the data folder, under the stamp of the import; usable by import-data.
+  const plain = await importWith();
+  assert.deepEqual(await keptBeside(plain.dataDir), [`data.before-import-${stamp}`]);
+  const plainCopy = path.join(path.dirname(plain.dataDir), `data.before-import-${stamp}`);
+  assert.deepEqual(plain.done.result.previousArchive, keptResult(plain.before, "beside_data", `data.before-import-${stamp}`));
+  assert.deepEqual(await buildArchiveInventory(plainCopy), plain.before);
+  assert.deepEqual(plain.lines, []);
+  const previousContent = await contentMap(plainCopy);
+  await plain.manager.stop();
+  await importDataFolder({ from: plainCopy, to: plain.dataDir, replace: true });
+  assert.deepEqual(await contentMap(plain.dataDir), previousContent, "the kept copy brings the previous archive back");
+
+  // 2) A folder already has the name: the next suffix, the folder untouched.
+  const taken = await importWith({
+    prepare: async (dataDir) => {
+      await mkdir(path.join(path.dirname(dataDir), `data.before-import-${stamp}`));
+      await writeFile(path.join(path.dirname(dataDir), `data.before-import-${stamp}`, "mine.txt"), "not Wardrobe's");
+    },
+  });
+  const takenParent = path.dirname(taken.dataDir);
+  assert.deepEqual(await keptBeside(taken.dataDir), [`data.before-import-${stamp}`, `data.before-import-${stamp}-1`]);
+  assert.deepEqual(await readdir(path.join(takenParent, `data.before-import-${stamp}`)), ["mine.txt"]);
+  assert.equal(await readFile(path.join(takenParent, `data.before-import-${stamp}`, "mine.txt"), "utf8"), "not Wardrobe's");
+  assert.deepEqual(taken.done.result.previousArchive, keptResult(taken.before, "beside_data", `data.before-import-${stamp}-1`));
+  assert.deepEqual(await buildArchiveInventory(path.join(takenParent, `data.before-import-${stamp}-1`)), taken.before);
+
+  // 3) The rename next to the data folder fails (another volume, no permission): kept inside .local-backup.
+  const labels = [];
+  const inside = await importWith({
+    onRename: async (label) => {
+      if (label.startsWith("keep:")) labels.push(label);
+      if (label === "keep:beside_data:before") throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    },
+  });
+  assert.deepEqual(labels, ["keep:beside_data:before", "keep:inside_data:before", "keep:inside_data:after"]);
+  assert.deepEqual(await keptBeside(inside.dataDir), []);
+  assert.deepEqual(inside.done.result.previousArchive, keptResult(inside.before, "inside_data", `data.before-import-${stamp}`));
+  assert.deepEqual(await buildArchiveInventory(path.join(inside.dataDir, ".local-backup", `data.before-import-${stamp}`)), inside.before);
+
+  // 4) Every rename fails: the import still completes and says the copy is gone.
+  const failed = await importWith({
+    onRename: async (label) => {
+      if (label.startsWith("keep:") && label.endsWith(":before")) throw Object.assign(new Error("held"), { code: "EPERM" });
+    },
+  });
+  assert.deepEqual(await keptBeside(failed.dataDir), []);
+  assert.deepEqual(await readdir(path.join(failed.dataDir, ".local-backup")), ["import"]);
+  assert.deepEqual(failed.done.result.previousArchive, {
+    kept: false, location: null, name: null, files: failed.before.files.length, bytes: keptResult(failed.before).bytes, reason: "move_failed",
+  });
+  assert.deepEqual(failed.lines, ["[local-backup] previous archive not kept: move_failed"]);
+
+  // 5) No usable name (a data folder name too long to extend): no copy, and the outcome says so.
+  const long = await importWith({ name: "d".repeat(205) });
+  assert.deepEqual(await keptBeside(long.dataDir), []);
+  assert.deepEqual(await readdir(path.join(long.dataDir, ".local-backup")), ["import"]);
+  assert.deepEqual(long.done.result.previousArchive, {
+    kept: false, location: null, name: null, files: long.before.files.length, bytes: keptResult(long.before).bytes, reason: "name_unavailable",
+  });
+  assert.deepEqual(long.lines, ["[local-backup] previous archive not kept: name_unavailable"]);
+});
+
+test("the previous archive name is chosen without ever failing, and recovery reports only the real copy", async (t) => {
+  const base = await tempDir(t);
+  const date = new Date(Date.parse("2026-12-03T08:09:10.000Z"));
+  assert.equal(await freePreviousArchiveName(path.join(base, "data"), date), "data.before-import-20261203T080910Z");
+  assert.equal(await freePreviousArchiveName(path.join(base, "x".repeat(230)), date), null, "too long");
+  assert.equal(await freePreviousArchiveName(path.join(base, "data"), new Date(Number.NaN)), null, "invalid date");
+  await mkdir(path.join(base, "data", ".local-backup", "data.before-import-20261203T080910Z"), { recursive: true });
+  assert.equal(await freePreviousArchiveName(path.join(base, "data"), date), "data.before-import-20261203T080910Z-1", "free in both places");
+
+  // A copy of a real previous archive, as the swap leaves it in its journal.
+  const dataDir = path.join(base, "data");
+  await seedPopulated(dataDir, { count: 2, tag: "prev", generation: 2 });
+  const previousInventory = await buildArchiveInventory(dataDir);
+  const rollback = path.join(dataDir, ".local-backup", "import", "tx", "rollback", "raw-1");
+  const copyArchive = async (to) => {
+    await mkdir(to, { recursive: true });
+    for (const file of previousInventory.files) {
+      await mkdir(path.dirname(path.join(to, ...file.path.split("/"))), { recursive: true });
+      await cp(path.join(dataDir, ...file.path.split("/")), path.join(to, ...file.path.split("/")));
+    }
+  };
+  const name = "data.before-import-20261203T080910Z-1";
+  const journal = (extra, rollbackDirectory = rollback) => ({ id: "tx", rollbackDirectory, previousInventory, extra });
+
+  // Nothing asked (an empty archive, a journal written before this existed).
+  assert.equal(await keepPreviousArchive({ root: dataDir, journal: journal({ backupId: "b" }) }), null);
+  assert.equal(await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: null }) }), null);
+  assert.equal((await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: false }) })).reason, "name_unavailable");
+  assert.equal((await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: "../escape.before-import-20261203T080910Z" }) })).reason, "name_unavailable");
+
+  // A partial copy (a cleanup interrupted after a failed move) is never kept, and left where it is.
+  await copyArchive(rollback);
+  const partialFile = path.join(rollback, ...previousInventory.files.at(-1).path.split("/"));
+  await rm(partialFile);
+  assert.deepEqual(await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: name }) }), {
+    kept: false, location: null, name: null, files: previousInventory.files.length, bytes: keptResult(previousInventory).bytes, reason: "incomplete",
+  });
+  assert.equal(await exists(rollback), true);
+  assert.equal(await exists(path.join(base, name)), false);
+  await rm(rollback, { recursive: true });
+
+  // Recovery after the rename (no rollback copy any more): a foreign folder next to the data folder is not the copy.
+  await mkdir(path.join(base, name));
+  await writeFile(path.join(base, name, "library.json"), "[]");
+  const missing = await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: name }) });
+  assert.equal(missing.kept, false);
+  assert.equal(missing.reason, "missing");
+  await copyArchive(path.join(dataDir, ".local-backup", name));
+  assert.deepEqual(await keepPreviousArchive({ root: dataDir, journal: journal({ keepPrevious: name }) }), keptResult(previousInventory, "inside_data", name));
+  assert.deepEqual(await readdir(path.join(base, name)), ["library.json"], "the foreign folder is untouched");
+});
+
+test("the outcome file carries only a validated name for the previous archive, never a path", () => {
+  const base = {
+    version: 1, importId: "11111111-1111-4111-8111-111111111111", backupId: "22222222-2222-4222-8222-222222222222", outcome: "committed",
+    recoveredAfterCrash: false, completedAt: "2026-12-03T08:09:10.000Z", archiveGeneration: 4, backup: null, settings: null,
+  };
+  assert.equal(normalizeImportResult(base).previousArchive, null, "an outcome written before this existed");
+  const good = { kept: true, location: "beside_data", name: "data.before-import-20261203T080910Z-2", files: 3, bytes: 99, reason: null };
+  assert.deepEqual(normalizeImportResult({ ...base, previousArchive: good }).previousArchive, good);
+  for (const name of ["../data.before-import-20261203T080910Z", "a/data.before-import-20261203T080910Z", "C:\\data.before-import-20261203T080910Z", "..", "data", "/abs/x"]) {
+    const value = normalizeImportResult({ ...base, previousArchive: { ...good, name } }).previousArchive;
+    assert.equal(value.name, null, name);
+    assert.equal(value.kept, false, name);
+  }
+  const unknown = normalizeImportResult({ ...base, previousArchive: { ...good, location: "/srv/elsewhere", extra: "x" } }).previousArchive;
+  assert.equal(unknown.location, null);
+  assert.equal(unknown.kept, false);
+  assert.equal(Object.hasOwn(unknown, "extra"), false);
+  assert.equal(normalizeImportResult({ ...base, previousArchive: { ...good, kept: false, reason: "Not A Reason!" } }).previousArchive.reason, null);
+  assert.equal(normalizeImportResult({ ...base, previousArchive: "data.before-import-20261203T080910Z" }).previousArchive, null);
 });
 
 test("an expired token gives a new preview; a local change after the preview moves nothing", async (t) => {

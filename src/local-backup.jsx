@@ -232,7 +232,8 @@ function ImportPreview({ controller, snapshot, current }) {
       {preview.local.populated && (
         <label className="r2-confirm-check">
           <input type="checkbox" checked={replace} disabled={Boolean(busy)} onChange={(event) => setReplace(event.target.checked)} />
-          Sostituisci tutto l’archivio su questo computer ({formatArchiveSummary(preview.local)}) con il backup. Quello che c’è solo qui va perso.
+          Sostituisci tutto l’archivio su questo computer ({formatArchiveSummary(preview.local)}) con il backup. Wardrobe conserva una copia
+          dell’archivio attuale accanto alla cartella dei dati (o al suo interno, se lì non può): l’esito dell’import dice dove, o se non è stato possibile.
         </label>
       )}
 
@@ -257,6 +258,15 @@ function RecoverButton({ controller, snapshot }) {
       </button>
     </div>
   );
+}
+
+/** Where the archive replaced by a committed import was kept, or that it could not be. */
+function PreviousArchiveNote({ previous }) {
+  if (!previous) return null;
+  if (!previous.kept) return <p>Non è stato possibile conservare una copia dell’archivio precedente.</p>;
+  return previous.location === "inside_data"
+    ? <p>L’archivio precedente è conservato nella cartella dei dati, in <code>.local-backup/{previous.name}</code>: elimina la cartella quando non ti serve più.</p>
+    : <p>L’archivio precedente è conservato accanto alla cartella dei dati, in <code>{previous.name}</code>: elimina la cartella quando non ti serve più.</p>;
 }
 
 /** A failure before anything moved, or a swap rolled back in place, whose coordination state could not be read or closed. */
@@ -298,6 +308,7 @@ function ImportOutcome({ controller, snapshot, current }) {
         ? <p>Backup importato{result.backup ? `: ${formatArchiveSummary(result.backup)}` : ""}{result.completedAt ? ` · ${formatImportDate(result.completedAt)}` : ""}.</p>
         : <p>L’import si è interrotto ed è stato annullato: l’archivio su questo computer è quello di prima.</p>}
       {result?.recoveredAfterCrash && <p>L’import non si era chiuso correttamente: Wardrobe l’ha concluso con il ripristino automatico.</p>}
+      {committed && <PreviousArchiveNote previous={result.previousArchive} />}
       {settings && (
         <ul className="local-backup-values">
           {settings.applied.map((group) => <li key={`a-${group}`}>{importGroupLabel(group)}: applicate</li>)}

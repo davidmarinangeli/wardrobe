@@ -19,7 +19,8 @@ import {
   applySettingsToEnvFile, assertImportSpace, backupSettingsGroups, extractBackup, inspectBackup, inspectStagedBackup, parseSettingsGroups, readBackupSettings,
 } from "./local-backup-import.mjs";
 import {
-  LAST_RESULT_FILE, LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND, localBackupImportPaths, readLastImportResult, removeLastImportResult, writeLastImportResult,
+  LAST_RESULT_FILE, LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND, freePreviousArchiveName, keepPreviousArchive, localBackupImportPaths, readLastImportResult,
+  removeLastImportResult, writeLastImportResult,
 } from "./local-backup-recovery.mjs";
 import { openBackupZip } from "./local-backup-zip.mjs";
 
@@ -48,8 +49,13 @@ export { LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND };
  *    `pausedReason: "local_import"` persisted → `withArchiveMaintenance` →
  *    the preconditions again (a job created after the confirmation fails the
  *    import) → `runArchiveSwap` (journal under `.local-backup/import`) → the
- *    outcome in `last-result.json` → the chosen settings written to `.env`
- *    → `onEnvSaved`.
+ *    previous archive kept → the outcome in `last-result.json` → the chosen
+ *    settings written to `.env` → `onEnvSaved`. Over a populated archive the
+ *    journal carries the name chosen beforehand for the previous archive
+ *    (`extra.keepPrevious`): right after the commit the swap's verified
+ *    rollback copy is renamed to `<data>.before-import-<timestamp>` (or to
+ *    `<data>/.local-backup/<name>` when that fails), in process or by the crash
+ *    recovery, instead of being deleted with the transaction.
  * 4. A swap is never aborted: shutdown stops uploads and extraction only;
  *    `settled()` waits for a running swap. A killed process is recovered by
  *    `recoverLocalBackupImport` (the coordinator's default recovery).
@@ -703,14 +709,18 @@ export function createLocalBackupImportManager({
     let journaled = false;
     let archiveGeneration = null;
     const backupInfo = { createdAt: entry.backup.createdAt, appVersion: entry.backup.appVersion, source: entry.backup.source, files: entry.backup.files, bytes: entry.backup.bytes };
+    let previousArchive = null;
     const baseResult = () => ({
       version: 1, importId: entry.importId, backupId: entry.backup.backupId, outcome: "committed", recoveredAfterCrash: false,
-      completedAt: new Date(now()).toISOString(), archiveGeneration, backup: backupInfo,
+      completedAt: new Date(now()).toISOString(), archiveGeneration, backup: backupInfo, previousArchive,
     });
     try {
       // The staging must still be exactly what the preview verified.
       const staged = await buildArchiveInventory(incomingDir(entry.importId));
       if (inventoryFingerprint(staged) !== token.stagedFingerprint) throw new LocalBackupError("backup_invalid", { errors: ["The extracted backup changed after the preview"] });
+      // The archive the preview showed populated is kept after the commit
+      // (the swap proves it is still that one). `false`: no usable name.
+      const keepPrevious = entry.preview.local.populated ? (await freePreviousArchiveName(archiveRoot, new Date(now()))) || false : null;
       if (r2 && typeof r2.pauseForLocalImport === "function") {
         previousMode = await r2.pauseForLocalImport();
         paused = true;
@@ -726,7 +736,7 @@ export function createLocalBackupImportManager({
         return runArchiveSwap({
           root: archiveRoot, controlDir: paths.dir, transactionId: entry.importId, incomingDir: incomingDir(entry.importId),
           expectedLocalFingerprint: token.localFingerprint || UNREADABLE_LOCAL, kind: LOCAL_BACKUP_KIND,
-          extra: { backupId: entry.backup.backupId, backup: backupInfo, settingsGroups: groups },
+          extra: { backupId: entry.backup.backupId, backup: backupInfo, settingsGroups: groups, keepPrevious },
           hooks: {
             onRename: swapHooks.onRename,
             onJournalSave: async (label, journal) => {
@@ -734,9 +744,12 @@ export function createLocalBackupImportManager({
               await swapHooks.onJournalSave?.(label, journal);
             },
             onDurability: swapHooks.onDurability,
-            afterCommit: async ({ archiveGeneration: generation }) => {
+            afterCommit: async ({ journal, archiveGeneration: generation }) => {
               committed = true;
               archiveGeneration = generation;
+              // Before the cleanup, which would delete the rollback copy. Never throws.
+              previousArchive = await keepPreviousArchive({ root: archiveRoot, journal, onRename: swapHooks.onRename, onDurability: swapHooks.onDurability });
+              if (previousArchive && !previousArchive.kept) log(`[local-backup] previous archive not kept: ${previousArchive.reason}`);
               // Recorded before .env is touched: settings count as not applied until they are.
               const pending = groups.length ? { applied: [], skipped: groups.map((group) => ({ group, reason: blocked.get(group) || "interrupted" })), shadowed: [] } : null;
               try { await writeLastImportResult(archiveRoot, { ...baseResult(), settings: pending }); }

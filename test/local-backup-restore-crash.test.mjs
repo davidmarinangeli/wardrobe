@@ -32,6 +32,11 @@ async function exists(file) {
 
 const sameMap = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 
+/** The previous archives kept next to the data folder of `root`. */
+async function keptBeside(root) {
+  return (await readdir(root)).filter((name) => name.startsWith("data.before-import-"));
+}
+
 /** A local archive with the R2 sync on (a snapshot published to the fake S3). */
 async function localWithR2(t, fake) {
   const root = await tempDir(t, "wardrobe-local-import-crash-");
@@ -60,10 +65,14 @@ test("a crash at swap boundaries is resolved by the default recovery, without an
   const total = Number(clean.output.trim().split(" ").at(-1));
   assert.ok(total > 10, `boundaries: ${total}`);
   assert.ok(sameMap(await contentMap(probe.dataDir), backupContent));
+  assert.equal((await keptBeside(probe.root)).length, 1, "a clean run keeps the previous archive");
 
+  // The last two boundaries are the rename that keeps the previous archive
+  // (`keep:beside_data:before` and `:after`), after the commit marker.
   const points = [...new Set([1, 2, 3, Math.floor(total / 3), Math.floor(total / 2), total - 2, total - 1, total])];
   let index = 0;
   const outcomes = { committed: 0, rolledBackWithJournal: 0 };
+  const committedWithJournal = new Set();
   for (const crashAt of points) {
     const local = await localWithR2(t, fake);
     const before = await buildArchiveInventory(local.dataDir);
@@ -82,11 +91,16 @@ test("a crash at swap boundaries is resolved by the default recovery, without an
     const after = await buildArchiveInventory(local.dataDir);
     assert.equal((await validateArchive(local.dataDir, after)).valid, true, `crash ${crashAt}: valid archive`);
     const committed = sameMap(await contentMap(local.dataDir), backupContent);
+    const kept = await keptBeside(local.root);
     if (committed) {
       const generation = JSON.parse(await readFile(path.join(local.dataDir, "archive-metadata.json"), "utf8")).archiveGeneration;
       assert.ok(generation > generationBefore, `crash ${crashAt}: generation above the previous one`);
+      // The previous archive is kept, whether the crash came before or after its rename.
+      assert.equal(kept.length, 1, `crash ${crashAt}: ${kept.join(", ")}`);
+      assert.deepEqual(await buildArchiveInventory(path.join(local.root, kept[0])), before, `crash ${crashAt}: the kept copy is the previous archive`);
     } else {
       assert.deepEqual(after, before, `crash ${crashAt}: rolled back byte for byte`);
+      assert.deepEqual(kept, [], `crash ${crashAt}: nothing kept after a rollback`);
     }
 
     // The R2 sync stays paused for the user's choice, whatever the outcome.
@@ -104,6 +118,14 @@ test("a crash at swap boundaries is resolved by the default recovery, without an
       assert.equal(last.recoveredAfterCrash, true);
       assert.equal(last.outcome, committed ? "committed" : "rolled_back");
       assert.deepEqual(last.settings, { applied: [], skipped: [{ group: "*", reason: "interrupted" }], shadowed: [] });
+      if (committed) {
+        committedWithJournal.add(crashAt);
+        assert.equal(last.previousArchive.kept, true, `crash ${crashAt}`);
+        assert.equal(last.previousArchive.location, "beside_data", `crash ${crashAt}`);
+        assert.equal(last.previousArchive.name, kept[0], `crash ${crashAt}`);
+      } else {
+        assert.equal(last.previousArchive, null, `crash ${crashAt}`);
+      }
     } else {
       assert.equal(committed, false, `crash ${crashAt}: no journal, nothing moved`);
     }
@@ -114,4 +136,6 @@ test("a crash at swap boundaries is resolved by the default recovery, without an
   // Both recovery paths were exercised.
   assert.ok(outcomes.committed >= 1, JSON.stringify(outcomes));
   assert.ok(outcomes.rolledBackWithJournal >= 3, JSON.stringify(outcomes));
+  // A crash right before and right after the rename of the previous archive: both committed, both kept.
+  assert.ok(committedWithJournal.has(total - 1) && committedWithJournal.has(total), [...committedWithJournal].join(", "));
 });

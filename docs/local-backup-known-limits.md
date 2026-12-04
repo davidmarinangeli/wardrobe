@@ -6,15 +6,8 @@ Quando un limite viene risolto, toglilo da questo file nello stesso commit.
 
 | # | Limite | Dove | Effetto |
 | --- | --- | --- | --- |
-| 3 | L'import web non conserva i dati precedenti | Web | Nessun ritorno indietro dopo il commit |
 | 5 | Il confronto dei nomi senza maiuscole è approssimato | Formato, zip | Casi limite con nomi non ASCII |
 | 6 | Il controllo "sync Google Drive attiva" vale "spenta" se lo stato non si legge | Web | Un import può partire con Drive attivo |
-
-## 3. Nessuna copia dei dati precedenti dopo un import web
-
-Da riga di comando e dall'app desktop la cartella precedente resta come `<data>.before-import-<timestamp>`. L'import web usa invece una copia di rollback interna, che serve solo fino al commit e poi viene eliminata: dopo il commit l'archivio sostituito non è più recuperabile. La guida d'uso lo dichiara e consiglia di esportare un backup prima.
-
-- **Possibile gestione**: conservare la copia di rollback come `before-import-<timestamp>` finché l'utente non la elimina (costa lo spazio dell'archivio precedente), oppure proporre nella scheda un export automatico prima della conferma.
 
 ## 5. Confronto dei nomi senza maiuscole approssimato
 

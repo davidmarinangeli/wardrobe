@@ -567,6 +567,13 @@ test(".local-backup is private: path guard, Vite deny/watch and .gitignore", asy
   assert.match(gitignore, /^\.local-backup\/$/m);
 });
 
+test("the previous archives an import keeps next to the data folder are never served, watched or committed", async () => {
+  const vite = await readFile(path.join(repoRoot, "vite.config.mjs"), "utf8");
+  assert.equal(vite.split('"**/*.before-import-*/**"').length - 1, 2, "denied to the dev server and ignored by the watcher");
+  const gitignore = await readFile(path.join(repoRoot, ".gitignore"), "utf8");
+  assert.match(gitignore, /^\*\.before-import-\*\/$/m);
+});
+
 test("server.mjs dispatches export-data", async () => {
   const output = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(repoRoot, "scripts", "server.mjs"), "export-data", "--help"], { stdio: ["ignore", "pipe", "pipe"] });

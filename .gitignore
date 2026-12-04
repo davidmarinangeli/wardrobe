@@ -40,3 +40,7 @@ docs/screenshots/*.mov
 # Private local backup working area: hard links of an export in progress and
 # import staging (never archived).
 .local-backup/
+
+# Previous archives kept by every import of a local backup or data folder
+# (<data>.before-import-<timestamp>, next to the data folder): personal photos.
+*.before-import-*/
