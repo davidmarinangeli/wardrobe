@@ -12,7 +12,7 @@ import { buildArchiveInventory, validateArchive } from "./archive-store.mjs";
 import { inventoryFingerprint, runArchiveSwap, syncDirectory } from "./archive-transaction.mjs";
 import { contentFingerprint } from "./cloudflare-r2-layout.mjs";
 import { readRestoreIntent } from "./cloudflare-r2-recovery.mjs";
-import { isSemanticallyEmpty } from "./google-drive-sync.mjs";
+import { isSemanticallyEmpty, readGoogleDriveSyncMode } from "./google-drive-sync.mjs";
 import { toLocalBackupError } from "./local-backup-export.mjs";
 import { LocalBackupError, MANIFEST_ENTRY, MAX_BACKUP_BYTES, PLACEHOLDER_SHA256 } from "./local-backup-format.mjs";
 import {
@@ -42,8 +42,9 @@ export { LOCAL_BACKUP_CONTROL_DIR, LOCAL_BACKUP_KIND };
  *    the import, to the full-hash fingerprint of the local archive and to the
  *    fingerprint of the staging.
  * 3. `confirm` checks the token and the preconditions (no maintenance, no
- *    pending R2 restore, no Drive sync, no review jobs, not managed, space for
- *    the rollback copy), requires `replaceConfirmed` over a populated archive,
+ *    pending R2 restore, no Drive sync (read from its state on disk and
+ *    refused when unreadable), no review jobs, not managed, space for the
+ *    rollback copy), requires `replaceConfirmed` over a populated archive,
  *    reads the settings (the passphrase is verified here, before anything
  *    changes), then runs in the background: the R2 sync paused with
  *    `pausedReason: "local_import"` persisted → `withArchiveMaintenance` →
@@ -91,7 +92,7 @@ const ACTIVE_STAGES = Object.freeze(["uploading", "extracting", "verifying", "sw
 const CANCELLABLE_STAGES = Object.freeze(["uploading", "extracting", "verifying", "ready"]);
 /** Errors after which the verified staging is kept and a new preview is offered. */
 const RETRY_IN_PLACE = Object.freeze([
-  "local_changed_after_preview", "import_jobs_pending", "drive_sync_active", "sync_restore_pending",
+  "local_changed_after_preview", "import_jobs_pending", "drive_sync_active", "drive_sync_unreadable", "sync_restore_pending",
   "archive_maintenance", "insufficient_space", "managed_by_desktop",
 ]);
 /** Fingerprint that never matches: a local archive that could not be read at preview time. */
@@ -197,8 +198,10 @@ function presentError(error) {
  * Options:
  * - `dataDir`: the archive root; `root`: the project root whose `.env` the
  *   settings are written to;
- * - `sync`: `{ r2Worker, r2Manager, driveWorker, driveService }` accessors
- *   (each may be missing or return null);
+ * - `sync`: `{ r2Worker, r2Manager, driveService }` accessors (each may be
+ *   missing or return null). Whether the Drive sync is on is read from
+ *   `<dataDir>/.google-drive/sync-state.json` (`readGoogleDriveSyncMode`),
+ *   not taken from a worker;
  * - `env`: the environment that may shadow `.env` values (`process.env`);
  * - `onEnvSaved({ envPath, content, removed })`: the standalone server's
  *   in-place reload (Vite restarts itself on the `.env` write instead);
@@ -232,19 +235,25 @@ export function createLocalBackupImportManager({
 
   // ------------------------------------------------------------ environment
 
+  /**
+   * `driveSync` is `"on"`, `"off"` or `"unreadable"`: the Drive sync state of
+   * this archive read from disk, failing closed. An unreadable state refuses
+   * the import (rule 3) and counts as linked, so the `google-drive` settings
+   * group is not written.
+   */
   async function syncState() {
     const r2 = await call(() => sync.r2Worker?.()) || null;
-    const drive = await call(() => sync.driveWorker?.()) || null;
     const service = await call(() => sync.driveService?.()) || null;
-    const [r2Status, driveStatus, driveAuth] = await Promise.all([
+    const [r2Status, driveSync, driveAuth] = await Promise.all([
       r2 ? call(() => r2.getSafeStatus()) : null,
-      drive ? call(() => drive.getSafeStatus()) : null,
+      readGoogleDriveSyncMode(archiveRoot).catch(() => "unreadable"),
       service ? call(() => service.getStatus()) : null,
     ]);
     return {
       r2Enabled: Boolean(r2Status?.enabled),
-      driveEnabled: Boolean(driveStatus?.backupEnabled),
-      driveLinked: Boolean(driveStatus?.backupEnabled) || ["connected", "reconnect_required", "target_changed"].includes(driveAuth?.state),
+      driveSync,
+      driveEnabled: driveSync === "on",
+      driveLinked: driveSync !== "off" || ["connected", "reconnect_required", "target_changed"].includes(driveAuth?.state),
     };
   }
 
@@ -282,7 +291,9 @@ export function createLocalBackupImportManager({
       if (maintenance.active) throw new LocalBackupError("archive_maintenance");
     }
     if (await r2RestorePending()) throw new LocalBackupError("sync_restore_pending");
-    if ((await syncState()).driveEnabled) throw new LocalBackupError("drive_sync_active");
+    const { driveSync } = await syncState();
+    if (driveSync === "on") throw new LocalBackupError("drive_sync_active");
+    if (driveSync === "unreadable") throw new LocalBackupError("drive_sync_unreadable");
     if (await pendingJobs()) throw new LocalBackupError("import_jobs_pending");
     // The rollback copy of the local archive is the swap's first step.
     const local = await archiveSize(archiveRoot).catch(() => ({ bytes: 0 }));
@@ -503,7 +514,8 @@ export function createLocalBackupImportManager({
     const blockers = [];
     if (maintenance.active) blockers.push(maintenance.error ? "recovery_required" : "archive_maintenance");
     if (restorePending) blockers.push("sync_restore_pending");
-    if (state.driveEnabled) blockers.push("drive_sync_active");
+    if (state.driveSync === "on") blockers.push("drive_sync_active");
+    if (state.driveSync === "unreadable") blockers.push("drive_sync_unreadable");
     if (jobsPending) blockers.push("import_jobs_pending");
     return { state, jobsPending, blockers, groups: settingsGroups(entry, state) };
   }

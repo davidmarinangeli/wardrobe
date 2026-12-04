@@ -48,15 +48,15 @@ export function apiPlugins({ env, react, onEnvSaved } = {}) {
     cloudflareR2SettingsApi({ env, onEnvSaved, isBackupActive: () => r2Archive.isBackupActive(), archiveStatus: () => r2Archive.archiveStatus() }),
     r2Archive,
     // Local backup export and web import (docs/local-backup-feature-06.md):
-    // the import reads the sync state through these accessors, pauses the R2
-    // sync before it replaces the archive and refuses while Drive syncs.
+    // the import reads the sync state through these accessors (the Drive sync
+    // state from the archive's own `.google-drive/`), pauses the R2 sync
+    // before it replaces the archive and refuses while Drive syncs.
     localBackupApi({
       env,
       onEnvSaved,
       sync: {
         r2Worker: () => r2Archive.getWorker(),
         r2Manager: () => r2Archive.getManager(),
-        driveWorker: () => drive.getSyncWorker?.() || null,
         driveService: () => drive.getService?.() || null,
       },
     }),

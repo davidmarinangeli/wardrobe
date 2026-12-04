@@ -134,6 +134,7 @@ const DECISION_COPY = {
 
 const BLOCKER_COPY = {
   drive_sync_active: "La sincronizzazione con Google Drive è attiva e Drive non ha un modo per riprenderla dopo una pausa: disattivala (o completa il passaggio a Cloudflare R2) da Cloud backup › Google Drive, poi torna qui.",
+  drive_sync_unreadable: "Non riesco a leggere lo stato della sincronizzazione con Google Drive, quindi non posso escludere che sia attiva e l’import resta bloccato finché non si legge: riprova tra poco. Se il problema resta, controlla Cloud backup › Google Drive, oppure importa da riga di comando (import-data) con Wardrobe chiuso.",
   import_jobs_pending: "Ci sono import di capi in revisione: completali o annullali prima di ripristinare il backup.",
   sync_restore_pending: "Un ripristino da Cloudflare R2 è in corso o in attesa: concludilo o abbandonalo da Cloud backup.",
   archive_maintenance: "L’archivio è in manutenzione: riprova tra poco.",
@@ -171,7 +172,7 @@ function ImportPreview({ controller, snapshot, current }) {
   const backupGroups = preview.settings?.groups || [];
   const chosen = groups.filter((group) => backupGroups.some((item) => item.id === group && item.available));
   const needsPassphrase = backupGroups.some((item) => chosen.includes(item.id) && item.secretNames.length > 0);
-  const driveBlocked = preview.blockers.includes("drive_sync_active");
+  const driveBlocked = preview.blockers.includes("drive_sync_active") || preview.blockers.includes("drive_sync_unreadable");
   const blocked = Boolean(busy) || driveBlocked || (preview.local.populated && !replace) || (needsPassphrase && !passphrase);
 
   // A refused passphrase is typed again; a new preview (new token) resets nothing else.

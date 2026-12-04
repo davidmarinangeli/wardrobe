@@ -87,7 +87,7 @@ test("the error table implements the plan's codes, HTTP statuses and exit codes"
     archive_changed: [503, 1], archive_maintenance: [503, 1], insufficient_space: [507, 1],
     target_exists: [409, 3], target_populated: [409, 3], target_busy: [null, 1], target_invalid: [null, 1],
     managed_by_desktop: [409, 2], export_running: [409, null], import_running: [409, null], import_jobs_pending: [409, null],
-    sync_restore_pending: [409, null], drive_sync_active: [409, null], local_changed_after_preview: [409, null], sync_conflict: [409, null],
+    sync_restore_pending: [409, null], drive_sync_active: [409, null], drive_sync_unreadable: [409, null], local_changed_after_preview: [409, null], sync_conflict: [409, null],
     recovery_required: [409, null], cross_origin_request: [403, null], method_not_allowed: [405, null], not_found: [404, null],
     cancelled: [null, 1], internal_error: [500, 1],
   };
@@ -95,7 +95,7 @@ test("the error table implements the plan's codes, HTTP statuses and exit codes"
   for (const [code, [status, exitCode]] of Object.entries(expected)) {
     assert.equal(LOCAL_BACKUP_ERRORS[code].status, status, code);
     assert.equal(LOCAL_BACKUP_ERRORS[code].exitCode, exitCode, code);
-    assert.equal(LOCAL_BACKUP_ERRORS[code].retryable, code === "archive_changed" || code === "archive_maintenance", code);
+    assert.equal(LOCAL_BACKUP_ERRORS[code].retryable, ["archive_changed", "archive_maintenance", "drive_sync_unreadable"].includes(code), code);
     assert.equal(typeof LOCAL_BACKUP_MESSAGES[code], "string");
     assert.ok(LOCAL_BACKUP_MESSAGES[code].length > 5);
   }

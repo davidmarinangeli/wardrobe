@@ -52,8 +52,9 @@ import { isForwardedSameOriginRequest, isSameOriginRequest } from "./same-origin
  *
  * Options: `env` (the settings object read before `process.env`);
  * `onEnvSaved` (the standalone server's `.env` reload, after an import applied
- * settings); `sync` (`{ r2Worker, r2Manager, driveWorker, driveService }`
- * accessors the import reads its preconditions from). For tests:
+ * settings); `sync` (`{ r2Worker, r2Manager, driveService }` accessors the
+ * import reads its preconditions from; the Drive sync state is read from the
+ * data folder). For tests:
  * `appVersion`, `statusCacheMs`, `link` (passed to the capture), `swapHooks`,
  * `importHooks`, `statfs`, `processEnv` (the environment that may shadow `.env`).
  */

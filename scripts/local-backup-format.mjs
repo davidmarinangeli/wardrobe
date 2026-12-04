@@ -65,6 +65,7 @@ export const LOCAL_BACKUP_ERRORS = Object.freeze({
   import_jobs_pending: entry("Ci sono import di capi in revisione: completali o annullali prima di ripristinare un backup.", 409, null),
   sync_restore_pending: entry("Un ripristino dal cloud è in corso o in attesa: riprova quando è terminato.", 409, null),
   drive_sync_active: entry("La sincronizzazione con Google Drive è attiva: disattivala prima di importare un backup.", 409, null),
+  drive_sync_unreadable: entry("Non riesco a leggere lo stato della sincronizzazione con Google Drive, quindi non posso escludere che sia attiva: riprova tra poco; se il problema resta, controlla Cloud backup › Google Drive.", 409, null, true),
   local_changed_after_preview: entry("I dati locali sono cambiati dopo l'anteprima: ricarica l'anteprima e conferma di nuovo.", 409, null),
   sync_conflict: entry("Questa anteprima non è più valida: ricaricala e riprova.", 409, null),
   recovery_required: entry("Un'operazione precedente sull'archivio non si è chiusa correttamente: riavvia Wardrobe per completare il ripristino.", 409, null),

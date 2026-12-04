@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import { writeRestoreIntent } from "../scripts/cloudflare-r2-recovery.mjs";
 import { readR2SyncState } from "../scripts/cloudflare-r2-sync.mjs";
 import { headKey } from "../scripts/cloudflare-r2-layout.mjs";
 import { importDataFolder } from "../scripts/data-import.mjs";
+import { readGoogleDriveSyncMode } from "../scripts/google-drive-sync.mjs";
 import { localBackupApi } from "../scripts/local-backup-api.mjs";
 import {
   freePreviousArchiveName, importTimestamp, keepPreviousArchive, normalizeImportResult, readLastImportResult, recoverLocalBackupImport,
@@ -72,6 +73,12 @@ async function waitHttpStage(server, stages, timeoutMs = 30_000) {
     if (Date.now() - started > timeoutMs) throw new Error(`stage: ${JSON.stringify(current)}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+/** Writes `<dataDir>/.google-drive/sync-state.json` (an object is written as JSON, a string as is). */
+async function writeDriveState(dataDir, state) {
+  await mkdir(path.join(dataDir, ".google-drive"), { recursive: true });
+  await writeFile(path.join(dataDir, ".google-drive", "sync-state.json"), typeof state === "string" ? state : JSON.stringify(state));
 }
 
 async function generationOf(dataDir) {
@@ -410,9 +417,7 @@ test("preconditions: review jobs (also when created after the confirmation), an 
   const before = await buildArchiveInventory(dataDir);
   const backup = await makeBackupZip(t);
   let injectJob = false;
-  let driveEnabled = false;
   const manager = makeManager(t, dataDir, {
-    sync: { driveWorker: () => ({ getSafeStatus: async () => ({ backupEnabled: driveEnabled }) }) },
     testHooks: {
       async beforeMaintenance() {
         if (injectJob) await mkdir(path.join(dataDir, "jobs", "job-after-confirm"), { recursive: true });
@@ -446,16 +451,180 @@ test("preconditions: review jobs (also when created after the confirmation), an 
   await assert.rejects(manager.confirm({ importId: ready.importId, actionToken: refused.preview.actionToken, replaceConfirmed: true }), { code: "sync_restore_pending" });
   await rm(path.join(dataDir, ".cloudflare-r2"), { recursive: true });
 
-  // A Drive sync on: the import cannot be confirmed (Drive has no resume).
-  driveEnabled = true;
-  assert.ok((await manager.status()).preview.blockers.includes("drive_sync_active"));
-  await assert.rejects(manager.confirm({ importId: ready.importId, actionToken: refused.preview.actionToken, replaceConfirmed: true }), { code: "drive_sync_active" });
-  assert.deepEqual((await buildArchiveInventory(dataDir)).files, before.files);
-  driveEnabled = false;
+  // A Drive sync on (also paused), read from the archive's own Drive state:
+  // the import cannot be confirmed (Drive has no resume). No worker is wired.
+  for (const paused of [false, true]) {
+    await writeDriveState(dataDir, { version: 1, enabled: true, paused, phase: "idle" });
+    const blocked = (await manager.status()).preview;
+    assert.deepEqual(blocked.blockers, ["drive_sync_active"]);
+    assert.equal(blocked.sync.driveEnabled, true);
+    await assert.rejects(manager.confirm({ importId: ready.importId, actionToken: refused.preview.actionToken, replaceConfirmed: true }), { code: "drive_sync_active" });
+    assert.deepEqual((await buildArchiveInventory(dataDir)).files, before.files);
+  }
+  await writeDriveState(dataDir, { version: 1, enabled: false, paused: true, phase: "disabled" });
+  assert.deepEqual((await manager.status()).preview.blockers, []);
 
   // Desktop app: refused.
   const managed = makeManager(t, path.join(await tempDir(t), "data"), { managed: () => true });
   await assert.rejects(upload(managed, backup), { code: "managed_by_desktop" });
+});
+
+test("readGoogleDriveSyncMode: on/off from the persisted Drive state, unreadable never reads as off, nothing is written", async (t) => {
+  const base = await tempDir(t);
+  const dataDir = path.join(base, "data");
+  await mkdir(dataDir, { recursive: true });
+  const privateDir = path.join(dataDir, ".google-drive");
+  const stateFile = path.join(privateDir, "sync-state.json");
+
+  // No Drive folder: off, and the folder is not created.
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "off");
+  assert.equal(await lstat(privateDir).catch((error) => error.code), "ENOENT");
+  assert.equal(await readGoogleDriveSyncMode(path.join(base, "missing")), "off");
+  // Only the archive coordination folder: off.
+  await mkdir(path.join(privateDir, "archive-coordination"), { recursive: true });
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "off");
+
+  const cases = [
+    [{ version: 1, enabled: true, paused: false }, "on"],
+    [{ version: 1, enabled: true, paused: true }, "on"],
+    [{ enabled: true, candidate: { name: "not a valid candidate" } }, "on"],
+    [{ version: 1, enabled: false, paused: true }, "off"],
+    ["{ not json", "unreadable"],
+    ["", "unreadable"],
+    [{ version: 1, paused: false }, "unreadable"],
+    [{ version: 1, enabled: "yes" }, "unreadable"],
+    [{ version: 1, enabled: 1 }, "unreadable"],
+    [[{ enabled: false }], "unreadable"],
+    ["null", "unreadable"],
+  ];
+  for (const [state, expected] of cases) {
+    await writeFile(stateFile, typeof state === "string" ? state : JSON.stringify(state));
+    const before = await stat(stateFile);
+    const bytes = await readFile(stateFile);
+    assert.equal(await readGoogleDriveSyncMode(dataDir), expected, JSON.stringify(state));
+    assert.deepEqual(await readFile(stateFile), bytes, "the state is not rewritten");
+    assert.equal((await stat(stateFile)).mtimeMs, before.mtimeMs);
+  }
+
+  // A state file that is not a file.
+  await rm(stateFile);
+  await mkdir(stateFile);
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "unreadable");
+  await rm(stateFile, { recursive: true });
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "off");
+
+  // A Drive folder that is a file, or a link (a junction on Windows) to a
+  // folder whose state says off: unreadable, never followed.
+  await rm(privateDir, { recursive: true });
+  await writeFile(privateDir, "not a folder");
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "unreadable");
+  await rm(privateDir);
+  const elsewhere = path.join(base, "elsewhere");
+  await mkdir(elsewhere);
+  await writeFile(path.join(elsewhere, "sync-state.json"), JSON.stringify({ version: 1, enabled: false }));
+  await symlink(elsewhere, privateDir, "junction");
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "unreadable");
+});
+
+test("readGoogleDriveSyncMode: a symlinked state file is unreadable", { skip: process.platform === "win32" && "file symlinks need a privilege on Windows" }, async (t) => {
+  const base = await tempDir(t);
+  const dataDir = path.join(base, "data");
+  await mkdir(path.join(dataDir, ".google-drive"), { recursive: true });
+  await writeFile(path.join(base, "state.json"), JSON.stringify({ version: 1, enabled: false }));
+  await symlink(path.join(base, "state.json"), path.join(dataDir, ".google-drive", "sync-state.json"));
+  assert.equal(await readGoogleDriveSyncMode(dataDir), "unreadable");
+});
+
+test("an unreadable Drive sync state refuses the web import (fail closed) and keeps the verified staging", async (t) => {
+  const settings = sentinelSettings();
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t, { settings });
+  const manager = makeManager(t, dataDir);
+  const ready = await uploadReady(manager, backup);
+  assert.equal(ready.stage, "ready");
+  const google = (preview) => preview.settings.groups.find((group) => group.id === "google-drive");
+  assert.equal(google(ready.preview).available, true, "no Drive state: off, the group may be written");
+
+  const stateFile = path.join(dataDir, ".google-drive", "sync-state.json");
+  const unreadable = [
+    ["invalid JSON", () => writeDriveState(dataDir, "{ broken")],
+    ["no enabled", () => writeDriveState(dataDir, { version: 1, paused: false })],
+    ["enabled not a boolean", () => writeDriveState(dataDir, { version: 1, enabled: "yes" })],
+    ["a folder", async () => { await rm(stateFile, { force: true }); await mkdir(stateFile, { recursive: true }); }],
+  ];
+  for (const [label, make] of unreadable) {
+    await make();
+    const current = await manager.status();
+    assert.equal(current.stage, "ready", label);
+    assert.equal(current.importId, ready.importId, label);
+    assert.deepEqual(current.preview.blockers, ["drive_sync_unreadable"], label);
+    assert.equal(current.preview.sync.driveEnabled, false, label);
+    assert.equal(current.preview.sync.driveLinked, true, label);
+    assert.equal(google(current.preview).available, false, label);
+    assert.equal(google(current.preview).blockedReason, "drive_linked", label);
+    await assert.rejects(
+      manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true }),
+      { code: "drive_sync_unreadable", retryable: true, status: 409 },
+      label,
+    );
+    assert.deepEqual((await buildArchiveInventory(dataDir)).files, before.files, label);
+    assert.deepEqual(await importFolder(dataDir), [ready.importId], `${label}: the staging is kept`);
+    await rm(stateFile, { recursive: true, force: true });
+  }
+
+  // Readable again and off: the blocker clears and the same staging imports.
+  await writeDriveState(dataDir, { version: 1, enabled: false, paused: true, phase: "disabled" });
+  const clear = await manager.status();
+  assert.deepEqual(clear.preview.blockers, []);
+  assert.equal(google(clear.preview).available, true);
+  await manager.confirm({ importId: ready.importId, actionToken: clear.preview.actionToken, replaceConfirmed: true });
+  const done = await waitStage(manager, ["complete", "failed"]);
+  assert.equal(done.stage, "complete", JSON.stringify(done.error));
+  assert.deepEqual(await contentMap(dataDir), await contentMap(backup.sourceDir));
+});
+
+test("a Drive sync state that turns unreadable before the maintenance fails the import in place; the R2 sync goes back to its mode", async (t) => {
+  const dataDir = path.join(await tempDir(t), "data");
+  await seedPopulated(dataDir, { count: 2, tag: "local", generation: 4 });
+  const before = await buildArchiveInventory(dataDir);
+  const backup = await makeBackupZip(t);
+  const r2Calls = [];
+  const r2 = {
+    getSafeStatus: async () => ({ enabled: false }),
+    pauseForLocalImport: async () => { r2Calls.push("pause"); return { enabled: true, paused: false }; },
+    restoreAfterLocalImport: async (mode) => { r2Calls.push(["restore", mode]); },
+  };
+  let corrupt = true;
+  const manager = makeManager(t, dataDir, {
+    sync: { r2Worker: () => r2 },
+    testHooks: {
+      async beforeMaintenance() {
+        if (corrupt) await writeDriveState(dataDir, "{ truncated");
+      },
+    },
+  });
+  const ready = await uploadReady(manager, backup);
+  await writeDriveState(dataDir, { version: 1, enabled: false, paused: true, phase: "disabled" });
+  assert.deepEqual((await manager.status()).preview.blockers, []);
+
+  await manager.confirm({ importId: ready.importId, actionToken: ready.preview.actionToken, replaceConfirmed: true });
+  const back = await waitStage(manager, ["ready", "failed", "complete"]);
+  assert.equal(back.stage, "ready");
+  assert.equal(back.error.code, "drive_sync_unreadable");
+  assert.equal(back.error.retryable, true);
+  assert.notEqual(back.preview.actionToken, ready.preview.actionToken, "a new preview");
+  assert.deepEqual(back.preview.blockers, ["drive_sync_unreadable"]);
+  assert.deepEqual((await buildArchiveInventory(dataDir)).files, before.files, "nothing was swapped");
+  assert.deepEqual(r2Calls, ["pause", ["restore", { enabled: true, paused: false }]]);
+
+  corrupt = false;
+  await writeDriveState(dataDir, { version: 1, enabled: false, paused: true, phase: "disabled" });
+  const retry = await manager.status();
+  await manager.confirm({ importId: ready.importId, actionToken: retry.preview.actionToken, replaceConfirmed: true });
+  const done = await waitStage(manager, ["complete", "failed"]);
+  assert.equal(done.stage, "complete", JSON.stringify(done.error));
 });
 
 test("with the R2 sync on: paused for the import, nothing published after it; an error before the swap restores it", async (t) => {

@@ -27,6 +27,8 @@ const CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_RETRY_MS = 5 * 60 * 1000;
 const DEFAULT_POLL_MS = 15_000;
 const VERIFY_INTERVAL_MS = 5 * 60 * 1000;
+/** Largest `sync-state.json` the worker reads. */
+const MAX_SYNC_STATE_BYTES = 64 * 1024 * 1024;
 
 export class GoogleDriveSyncError extends Error {
   constructor(code, message = code, { retryable = false, cause } = {}) {
@@ -591,6 +593,42 @@ function snapshotName(fingerprintValue, epoch, nonce = randomUUID().slice(0, 8))
   return `wardrobe-snapshot-${fingerprintValue.slice(0, 20)}-${epoch}-${nonce}`;
 }
 
+/**
+ * Whether the Google Drive sync of the archive at `dataDir` is on, read
+ * straight from `<dataDir>/.google-drive/sync-state.json`: `"on"`, `"off"` or
+ * `"unreadable"`. It is the `enabled` bit that `getSafeStatus().backupEnabled`
+ * reports (a paused sync still counts as on), without asking a worker: the
+ * worker keeps no `enabled` in memory (every status and run reads this file),
+ * and the caller may hold a data folder that is not the one the Drive plugin
+ * resolved from its environment. No `.google-drive/` or no state file is
+ * `"off"`, as for the worker; a state that cannot be read or has no boolean
+ * `enabled` (a lock that outlasts the retries, a permission error, a link or
+ * a non-file, invalid JSON, a file over the worker's size limit) is
+ * `"unreadable"`, never `"off"`. It only reads: no directory is created and
+ * no permission changed.
+ */
+export async function readGoogleDriveSyncMode(dataDir) {
+  const privateDir = path.join(path.resolve(dataDir), ".google-drive");
+  const stateFile = path.join(privateDir, "sync-state.json");
+  const lstatOrNull = (target) => lstat(target).catch((error) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+  try {
+    const directory = await lstatOrNull(privateDir);
+    if (!directory) return "off";
+    if (directory.isSymbolicLink() || !directory.isDirectory()) return "unreadable";
+    const info = await lstatOrNull(stateFile);
+    if (!info) return "off";
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_SYNC_STATE_BYTES) return "unreadable";
+    const bytes = await readFileWithRetry(stateFile);
+    if (bytes.length > MAX_SYNC_STATE_BYTES) return "unreadable";
+    const state = JSON.parse(bytes.toString("utf8"));
+    if (!state || typeof state !== "object" || Array.isArray(state) || typeof state.enabled !== "boolean") return "unreadable";
+    return state.enabled ? "on" : "off";
+  }
+  catch {
+    return "unreadable";
+  }
+}
+
 /** One persistent sync coordinator for one existing Google auth-service instance and archive. */
 export function createGoogleDriveSyncWorker({ service, dataDir, pollIntervalMs = DEFAULT_POLL_MS, now = Date.now, onRunLockReleased } = {}) {
   if (!service || typeof service.getTarget !== "function" || typeof service.getClient !== "function") throw new TypeError("The existing Google Drive auth service is required");
@@ -631,7 +669,7 @@ export function createGoogleDriveSyncWorker({ service, dataDir, pollIntervalMs =
     await chmod(stateFile, 0o600);
     try {
       const bytes = await readFileWithRetry(stateFile);
-      if (bytes.length > 64 * 1024 * 1024) throw new GoogleDriveSyncError("sync_state_invalid");
+      if (bytes.length > MAX_SYNC_STATE_BYTES) throw new GoogleDriveSyncError("sync_state_invalid");
       const parsed = JSON.parse(bytes.toString("utf8"));
       const state = {
         ...parsed,
